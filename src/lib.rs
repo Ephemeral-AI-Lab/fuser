@@ -91,6 +91,9 @@ use crate::session::MIN_WRITE_SIZE;
 pub use crate::session::Session;
 pub use crate::session::SessionACL;
 pub use crate::session::SessionUnmounter;
+pub use crate::session::lifecycle::{
+    ReceiverOutcome, SessionMonitor, SessionOutcome, SessionPhase, SessionRunner, SessionSnapshot,
+};
 pub use crate::set_attr::SetAttr;
 pub use crate::whence::Whence;
 pub use crate::xattr_flags::XattrFlags;
