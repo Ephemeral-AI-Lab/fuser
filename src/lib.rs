@@ -1817,6 +1817,7 @@ mod tests {
         ))));
         let se = session::SessionEventLoop {
             thread_name: "test".to_string(),
+            receive_buffer: crate::read_buf::BUFFER_SIZE,
             in_flight: Arc::new(interrupt::InFlight::new([ch.sender()])),
             index: 0,
             ch,

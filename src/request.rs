@@ -970,6 +970,7 @@ mod test {
         let event_loop = |(index, (ch, kernel))| {
             let se = SessionEventLoop {
                 thread_name: "test".to_string(),
+                receive_buffer: crate::read_buf::BUFFER_SIZE,
                 ch,
                 filesystem: filesystem.clone(),
                 allowed: SessionACL::Owner,

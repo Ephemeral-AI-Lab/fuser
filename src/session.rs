@@ -52,6 +52,7 @@ use crate::mnt::Unmount;
 use crate::mnt::mount_options::Config;
 use crate::mnt::mount_options::check_option_conflicts;
 use crate::notify::Notifier;
+use crate::read_buf::BUFFER_SIZE;
 use crate::read_buf::FuseReadBuf;
 use crate::reply::Reply;
 use crate::reply::ReplyRaw;
@@ -257,6 +258,8 @@ pub struct Session<FS: Filesystem> {
     /// Some operations are honoured by the kernel without being negotiated, so this,
     /// not `negotiated`, says whether the kernel can perform them
     pub(crate) kernel_capabilities: InitFlags,
+    /// Receive capacity is bounded by the `max_write` accepted during INIT.
+    pub(crate) receive_buffer: usize,
     pub(crate) config: Config,
 }
 
@@ -318,6 +321,7 @@ impl<FS: Filesystem> Session<FS> {
             proto_version: None,
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
+            receive_buffer: BUFFER_SIZE,
             config: options.clone(),
         };
 
@@ -363,6 +367,7 @@ impl<FS: Filesystem> Session<FS> {
             proto_version: None,
             negotiated: InitFlags::empty(),
             kernel_capabilities: InitFlags::empty(),
+            receive_buffer: BUFFER_SIZE,
             config,
         };
 
@@ -430,6 +435,7 @@ impl<FS: Filesystem> Session<FS> {
             proto_version,
             negotiated,
             kernel_capabilities,
+            receive_buffer,
             config,
         } = self;
 
@@ -484,6 +490,7 @@ impl<FS: Filesystem> Session<FS> {
                 kernel_abi: proto_version,
                 in_flight: in_flight.clone(),
                 index: i,
+                receive_buffer,
             };
             threads.push(thread::Builder::new().name(thread_name).spawn(move || {
                 CURRENT_SESSION.set(session_id);
@@ -671,6 +678,7 @@ impl<FS: Filesystem> Session<FS> {
             let response = init.reply(&config);
             <ReplyRaw as Reply>::new(request.unique(), ReplySender::Channel(self.ch.sender()))
                 .send_ll(&response);
+            self.receive_buffer = crate::read_buf::negotiated_size(config.max_write);
 
             return Ok(());
         }
@@ -735,17 +743,22 @@ pub(crate) struct SessionEventLoop<FS: Filesystem> {
     pub(crate) in_flight: Arc<InFlight>,
     /// Which of them this is, as `in_flight` knows them
     pub(crate) index: usize,
+    pub(crate) receive_buffer: usize,
 }
 
 impl<FS: Filesystem> SessionEventLoop<FS> {
     fn event_loop(&self) -> io::Result<()> {
-        self.event_loop_started(|| Ok(()))
+        self.event_loop_started(self.receive_buffer, || Ok(()))
     }
 
-    fn event_loop_started(&self, started: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fn event_loop_started(
+        &self,
+        receive_buffer: usize,
+        started: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         // Buffer for receiving requests from the kernel. Only one is allocated and
         // it is reused immediately after dispatching to conserve memory and allocations.
-        let mut buf = FuseReadBuf::new();
+        let mut buf = FuseReadBuf::with_size(receive_buffer);
         let buf = buf.as_mut();
         started()?;
         loop {
@@ -2565,6 +2578,7 @@ mod test {
         let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
         let se = SessionEventLoop {
             thread_name: "test".to_string(),
+            receive_buffer: BUFFER_SIZE,
             in_flight: Arc::new(InFlight::new([ch.sender()])),
             index: 0,
             ch,
@@ -2622,6 +2636,7 @@ mod test {
         let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
         let se = SessionEventLoop {
             thread_name: "test".to_string(),
+            receive_buffer: BUFFER_SIZE,
             in_flight: Arc::new(InFlight::new([ch.sender()])),
             index: 0,
             ch,
@@ -2707,6 +2722,7 @@ mod test {
         let ch = Channel::new(Arc::new(DevFuse::new(File::from(OwnedFd::from(device)))));
         let se = Arc::new(SessionEventLoop {
             thread_name: "test".to_string(),
+            receive_buffer: BUFFER_SIZE,
             in_flight: Arc::new(InFlight::new([ch.sender()])),
             index: 0,
             ch,

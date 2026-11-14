@@ -242,6 +242,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
             proto_version,
             negotiated,
             kernel_capabilities,
+            receive_buffer,
             config,
         } = session;
         let shared = &monitor.0;
@@ -299,6 +300,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
                     kernel_abi: proto_version,
                     in_flight: in_flight.clone(),
                     index,
+                    receive_buffer,
                 };
                 let monitor = monitor.clone();
                 match thread::Builder::new()
@@ -306,7 +308,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
                     .spawn(move || {
                         CURRENT_SESSION.set(session_id);
                         let guard = ReceiverGuard(monitor);
-                        event_loop.event_loop_started(|| guard.enter())
+                        event_loop.event_loop_started(receive_buffer, || guard.enter())
                     }) {
                     Ok(thread) => {
                         threads.push((index, thread));

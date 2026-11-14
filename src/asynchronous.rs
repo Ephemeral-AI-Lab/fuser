@@ -4848,6 +4848,7 @@ mod tests {
         let (ch, kernel) = connection();
         let se = SessionEventLoop {
             thread_name: "test".to_string(),
+            receive_buffer: crate::read_buf::BUFFER_SIZE,
             // The second is the event loop of `dispatch_apart`
             in_flight: Arc::new(InFlight::new([ch.sender(), ch.sender()])),
             index: 0,
@@ -4882,6 +4883,7 @@ mod tests {
     ) -> thread::JoinHandle<()> {
         let apart = SessionEventLoop {
             thread_name: "test-apart".to_string(),
+            receive_buffer: se.receive_buffer,
             in_flight: se.in_flight.clone(),
             index: 1,
             ch: se.ch.clone(),
