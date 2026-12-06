@@ -707,6 +707,11 @@ impl ReplyDirectory {
         }
     }
 
+    /// Returns the maximum reply buffer size in bytes requested by the kernel.
+    pub const fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
@@ -757,9 +762,19 @@ impl ReplyDirectoryPlus {
         }
     }
 
+    /// Returns the maximum reply buffer size in bytes requested by the kernel.
+    pub const fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
-    /// value to request the next entries in further readdir calls
+    /// value to request the next entries in further readdir calls.
+    ///
+    /// Note: `ino` is currently ignored in favor of `attr.ino`, which is written to both
+    /// `entry_out.nodeid` and `dirent.ino`. Callers should pass `ino == attr.ino`. To emit a
+    /// dirent-only entry without caching attributes or taking a lookup reference
+    /// (`entry_out.nodeid == 0` with a non-zero `dirent.ino`), use [`Self::add_entry_only`].
     pub fn add<T: AsRef<OsStr>>(
         &mut self,
         ino: INodeNo,
@@ -779,6 +794,24 @@ impl ReplyDirectoryPlus {
             attr.into(),
             *ttl,
         ))
+    }
+
+    /// Add a dirent-only entry to the directory reply buffer without caching attributes or
+    /// taking a lookup reference (`entry_out.nodeid == 0`, `dirent.ino == ino`).
+    /// Returns true if the buffer is full.
+    /// A transparent offset value can be provided for each entry. The kernel uses these
+    /// values to request the next entries in further readdir calls.
+    #[must_use]
+    pub fn add_entry_only<T: AsRef<OsStr>>(
+        &mut self,
+        ino: INodeNo,
+        offset: u64,
+        kind: FileType,
+        name: T,
+    ) -> bool {
+        let name = name.as_ref();
+        self.buf
+            .push_entry_only(&DirEntry::new(ino, DirEntOffset(offset), kind, name))
     }
 
     /// Reply to a request with the filled directory buffer
@@ -1229,8 +1262,31 @@ mod test {
             ],
         });
         let mut reply = ReplyDirectory::new(ll::RequestId(0xdeadbeef), sender, 4096);
+        assert_eq!(reply.capacity(), 4096);
         assert!(!reply.add(INodeNo(0xaabb), 1, FileType::Directory, "hello"));
         assert!(!reply.add(INodeNo(0xccdd), 2, FileType::RegularFile, "world.rs"));
+        reply.ok();
+    }
+
+    #[test]
+    fn reply_directory_plus_entry_only() {
+        let entry_out_len = if cfg!(target_os = "macos") { 144 } else { 128 };
+        let total_len: u32 = (16 + entry_out_len + 24 + 8).try_into().unwrap();
+        let mut expected = Vec::with_capacity(total_len as usize);
+        expected.extend_from_slice(&total_len.to_le_bytes());
+        expected.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        expected.resize(expected.len() + entry_out_len, 0);
+        expected.extend_from_slice(&[
+            0xbb, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x68, 0x65, 0x6c, 0x6c,
+            0x6f, 0x00, 0x00, 0x00,
+        ]);
+        let sender = ReplySender::Assert(AssertSender { expected });
+        let mut reply = ReplyDirectoryPlus::new(ll::RequestId(0xdeadbeef), sender, 4096);
+        assert_eq!(reply.capacity(), 4096);
+        assert!(!reply.add_entry_only(INodeNo(0xaabb), 1, FileType::Directory, "hello"));
         reply.ok();
     }
 

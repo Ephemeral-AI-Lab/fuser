@@ -8,6 +8,11 @@
   Mount and connection disposition remain with the caller.
 * Size receiver buffers from the negotiated maximum write size instead of
   allocating the protocol maximum for every receiver.
+* Add `ReplyDirectoryPlus::add_entry_only()` to emit dirent-only READDIRPLUS
+  entries with `entry_out.nodeid == 0` and a non-zero `dirent.ino`, expose
+  `ReplyDirectory::capacity()` and `ReplyDirectoryPlus::capacity()` for the
+  kernel reply buffer size, and document that `ReplyDirectoryPlus::add()`
+  currently uses `attr.ino`.
 
 ## 0.18.0 - 2026-07-22
 * Remove deprecated feature flags `abi-*`

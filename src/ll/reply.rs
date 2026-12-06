@@ -389,6 +389,10 @@ impl EntListBuf {
         }
     }
 
+    pub(crate) const fn capacity(&self) -> usize {
+        self.max_size
+    }
+
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
@@ -445,6 +449,10 @@ impl From<DirEntList> for ResponseData {
 impl DirEntList {
     pub(crate) fn new(max_size: usize) -> Self {
         Self(EntListBuf::new(max_size))
+    }
+
+    pub(crate) const fn capacity(&self) -> usize {
+        self.0.capacity()
     }
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
@@ -510,6 +518,10 @@ impl DirEntPlusList {
     pub(crate) fn new(max_size: usize) -> Self {
         Self(EntListBuf::new(max_size))
     }
+
+    pub(crate) const fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
     /// Add an entry to the directory reply buffer. Returns true if the buffer is full.
     /// A transparent offset value can be provided for each entry. The kernel uses these
     /// value to request the next entries in further readdir calls
@@ -531,6 +543,23 @@ impl DirEntPlusList {
                 off: x.offset.0,
                 namelen: name.len().try_into().expect("Name too long"),
                 typ: x.attr.attr.mode >> 12,
+            },
+        };
+        self.0.push([header.as_bytes(), name])
+    }
+
+    /// Add a dirent-only entry (`entry_out.nodeid == 0`) to the directory reply buffer.
+    /// Returns true if the buffer is full.
+    #[must_use]
+    pub(crate) fn push_entry_only<T: AsRef<Path>>(&mut self, ent: &DirEntry<T>) -> bool {
+        let name = ent.name.as_ref().as_os_str().as_bytes();
+        let header = abi::fuse_direntplus {
+            entry_out: abi::fuse_entry_out::default(),
+            dirent: abi::fuse_dirent {
+                ino: ent.ino.into(),
+                off: ent.offset.0,
+                namelen: name.len().try_into().expect("Name too long"),
+                typ: mode_from_kind_and_perm(ent.kind, 0) >> 12,
             },
         };
         self.0.push([header.as_bytes(), name])
@@ -917,5 +946,66 @@ mod test {
             r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
             expected
         );
+    }
+
+    #[test]
+    fn reply_directory_plus_entry_only() {
+        let entry_out_len = if cfg!(target_os = "macos") { 144 } else { 128 };
+        assert_eq!(std::mem::size_of::<abi::fuse_entry_out>(), entry_out_len);
+
+        let entry_size = entry_out_len + 24 + 8;
+        let total_len: u32 = (16 + 2 * entry_size).try_into().unwrap();
+        let mut expected = Vec::with_capacity(total_len as usize);
+        expected.extend_from_slice(&total_len.to_le_bytes());
+        expected.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // Entry 1: zeroed entry_out (nodeid == 0) + non-zero dirent.ino
+        expected.resize(expected.len() + entry_out_len, 0);
+        expected.extend_from_slice(&[
+            0xbb, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x68, 0x65, 0x6c, 0x6c,
+            0x6f, 0x00, 0x00, 0x00,
+        ]);
+        // Entry 2: zeroed entry_out (nodeid == 0) + non-zero dirent.ino
+        expected.resize(expected.len() + entry_out_len, 0);
+        expected.extend_from_slice(&[
+            0xdd, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x77, 0x6f, 0x72, 0x6c,
+            0x64, 0x2e, 0x72, 0x73,
+        ]);
+
+        let mut buf = DirEntPlusList::new(4096);
+        assert!(!buf.push_entry_only(&DirEntry::new(
+            INodeNo(0xaabb),
+            DirEntOffset(1),
+            FileType::Directory,
+            "hello",
+        )));
+        assert!(!buf.push_entry_only(&DirEntry::new(
+            INodeNo(0xccdd),
+            DirEntOffset(2),
+            FileType::RegularFile,
+            "world.rs",
+        )));
+        let r: ResponseData = buf.into();
+        assert_eq!(
+            r.with_iovec(RequestId(0xdeadbeef), ioslice_to_vec),
+            expected
+        );
+
+        let mut tight = DirEntPlusList::new(entry_size);
+        assert!(!tight.push_entry_only(&DirEntry::new(
+            INodeNo(0xaabb),
+            DirEntOffset(1),
+            FileType::Directory,
+            "hello",
+        )));
+        assert!(tight.push_entry_only(&DirEntry::new(
+            INodeNo(0xccdd),
+            DirEntOffset(2),
+            FileType::RegularFile,
+            "world.rs",
+        )));
     }
 }
