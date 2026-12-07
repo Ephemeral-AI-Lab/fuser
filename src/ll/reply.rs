@@ -1,13 +1,20 @@
 #![allow(refining_impl_trait)]
 
 use std::io::IoSlice;
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::prelude::OsStrExt;
+#[cfg(target_os = "wasi")]
+use std::os::wasi::ffi::OsStrExt;
+
+#[cfg(target_os = "wasi")]
+use crate::wasi::libc;
 use std::path::Path;
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use std::time::SystemTime;
 
 use smallvec::SmallVec;
+use zerocopy::FromZeros;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
 
@@ -531,6 +538,31 @@ impl DirEntPlusList {
                 off: x.offset.0,
                 namelen: name.len().try_into().expect("Name too long"),
                 typ: x.attr.attr.mode >> 12,
+            },
+        };
+        self.0.push([header.as_bytes(), name])
+    }
+    /// Add a name with no entry: node id 0 and a zeroed entry, so the kernel
+    /// lists the name but links no inode and counts no lookup for it.
+    /// Returns true if the buffer is full.
+    #[must_use]
+    pub(crate) fn push_name<T: AsRef<Path>>(&mut self, ent: &DirEntry<T>) -> bool {
+        let name = ent.name.as_ref().as_os_str().as_bytes();
+        let header = abi::fuse_direntplus {
+            entry_out: abi::fuse_entry_out {
+                nodeid: 0,
+                generation: 0,
+                entry_valid: 0,
+                attr_valid: 0,
+                entry_valid_nsec: 0,
+                attr_valid_nsec: 0,
+                attr: abi::fuse_attr::new_zeroed(),
+            },
+            dirent: abi::fuse_dirent {
+                ino: ent.ino.into(),
+                off: ent.offset.0,
+                namelen: name.len().try_into().expect("Name too long"),
+                typ: mode_from_kind_and_perm(ent.kind, 0) >> 12,
             },
         };
         self.0.push([header.as_bytes(), name])

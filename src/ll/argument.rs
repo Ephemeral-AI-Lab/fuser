@@ -4,7 +4,10 @@
 //! structures (request arguments).
 
 use std::ffi::OsStr;
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "wasi")]
+use std::os::wasi::ffi::OsStrExt;
 
 use zerocopy::FromBytes;
 use zerocopy::Immutable;

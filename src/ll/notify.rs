@@ -4,7 +4,11 @@ use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::num::TryFromIntError;
 #[allow(unused)]
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "wasi")]
+#[allow(unused)]
+use std::os::wasi::ffi::OsStrExt;
 
 use smallvec::SmallVec;
 use smallvec::smallvec;

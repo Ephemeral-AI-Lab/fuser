@@ -1,13 +1,18 @@
 use std::os::fd::AsFd;
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 use std::sync::Weak;
 
+#[cfg(not(target_os = "wasi"))]
 use log::error;
 
 use crate::dev_fuse::DevFuse;
+#[cfg(not(target_os = "wasi"))]
 use crate::ll::ioctl::fuse_backing_map;
+#[cfg(not(target_os = "wasi"))]
 use crate::ll::ioctl::fuse_dev_ioc_backing_close;
+#[cfg(not(target_os = "wasi"))]
 use crate::ll::ioctl::fuse_dev_ioc_backing_open;
 
 /// A reference to a previously opened fd intended to be used for passthrough
@@ -44,21 +49,33 @@ impl BackingId {
     /// This method is useful if you want to open a backing file reference without access to a reply
     /// object.
     pub fn create_raw(fuse_dev: impl AsFd, fd: impl AsFd) -> std::io::Result<u32> {
-        if !cfg!(target_os = "linux") {
-            return Err(std::io::Error::new(
+        // No device and no passthrough on wasm32-wasip1-threads.
+        #[cfg(target_os = "wasi")]
+        {
+            let _ = (fuse_dev, fd);
+            Err(std::io::Error::new(
                 std::io::ErrorKind::Other,
                 "backing IDs are only supported on Linux",
-            ));
+            ))
         }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            if !cfg!(target_os = "linux") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "backing IDs are only supported on Linux",
+                ));
+            }
 
-        let map = fuse_backing_map {
-            fd: fd.as_fd().as_raw_fd() as u32,
-            flags: 0,
-            padding: 0,
-        };
-        let id = unsafe { fuse_dev_ioc_backing_open(fuse_dev.as_fd().as_raw_fd(), &map) }?;
+            let map = fuse_backing_map {
+                fd: fd.as_fd().as_raw_fd() as u32,
+                flags: 0,
+                padding: 0,
+            };
+            let id = unsafe { fuse_dev_ioc_backing_open(fuse_dev.as_fd().as_raw_fd(), &map) }?;
 
-        Ok(id as u32)
+            Ok(id as u32)
+        }
     }
 
     pub(crate) fn create(channel: &Arc<DevFuse>, fd: impl AsFd) -> std::io::Result<Self> {
@@ -92,6 +109,7 @@ impl BackingId {
 
 impl Drop for BackingId {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "wasi"))]
         if let Some(ch) = self.channel.upgrade() {
             if let Err(e) = unsafe { fuse_dev_ioc_backing_close(ch.as_raw_fd(), &self.backing_id) }
             {

@@ -10,9 +10,14 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::path::Path;
 
+#[cfg(target_os = "wasi")]
+use crate::wasi::nix::unistd::{Gid, Pid, Uid};
 use log::warn;
+#[cfg(not(target_os = "wasi"))]
 use nix::unistd::Gid;
+#[cfg(not(target_os = "wasi"))]
 use nix::unistd::Pid;
+#[cfg(not(target_os = "wasi"))]
 use nix::unistd::Uid;
 #[cfg(feature = "serializable")]
 use serde::Deserialize;
@@ -34,6 +39,8 @@ pub(crate) enum RequestError {
     UnknownOperation(u32),
     /// Not enough data for arguments (short read).
     ShortRead(usize, usize),
+    /// The header's length is shorter than the header itself.
+    BadLength(u32),
     /// Insufficient argument data.
     InsufficientData,
 }
@@ -218,6 +225,11 @@ impl fmt::Display for RequestError {
                 write!(f, "Short read of FUSE request ({len} < {total})")
             }
             RequestError::InsufficientData => write!(f, "Insufficient argument data"),
+            RequestError::BadLength(len) => write!(
+                f,
+                "FUSE request length {len} is shorter than its header ({})",
+                size_of::<fuse_in_header>()
+            ),
         }
     }
 }
@@ -1704,7 +1716,9 @@ mod op {
                     arg: data.fetch()?,
                     data: data.fetch_all(),
                 };
-                assert!(out.data().len() == out.arg.size as usize);
+                if out.data().len() != out.arg.size as usize {
+                    return None;
+                }
                 out
             }),
             fuse_opcode::FUSE_STATFS => Operation::StatFs(StatFs { header }),
@@ -1723,7 +1737,9 @@ mod op {
                     name: data.fetch_str()?,
                     value: data.fetch_all(),
                 };
-                assert!(out.value.len() == out.arg.size as usize);
+                if out.value.len() != out.arg.size as usize {
+                    return None;
+                }
                 out
             }),
             fuse_opcode::FUSE_GETXATTR => Operation::GetXAttr(GetXAttr {
@@ -1808,10 +1824,16 @@ mod op {
                 arg: data.fetch()?,
             }),
             fuse_opcode::FUSE_DESTROY => Operation::Destroy(Destroy { header }),
-            fuse_opcode::FUSE_IOCTL => Operation::IoCtl(IoCtl {
-                header,
-                arg: data.fetch()?,
-                data: data.fetch_all(),
+            fuse_opcode::FUSE_IOCTL => Operation::IoCtl({
+                let out = IoCtl {
+                    header,
+                    arg: data.fetch()?,
+                    data: data.fetch_all(),
+                };
+                if out.data.len() < out.arg.in_size as usize {
+                    return None;
+                }
+                out
             }),
             fuse_opcode::FUSE_POLL => Operation::Poll(Poll {
                 header,
@@ -2208,6 +2230,9 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
         if data_len < header.len as usize {
             return Err(RequestError::ShortRead(data_len, header.len as usize));
         }
+        if (header.len as usize) < size_of::<fuse_in_header>() {
+            return Err(RequestError::BadLength(header.len));
+        }
         Ok(Self {
             header,
             data: &data[size_of::<fuse_in_header>()..header.len as usize],
@@ -2331,6 +2356,44 @@ mod tests {
                 assert_eq!(x.name(), OsStr::new("foo.txt"));
             }
             _ => panic!("Unexpected request operation"),
+        }
+    }
+
+    /// A request of `opcode` with `body` whose header claims `len` bytes.
+    #[cfg(target_endian = "little")]
+    fn crafted(opcode: u32, len: u32, body: &[u8]) -> AlignedData<[u8; 128]> {
+        let mut data = AlignedData([0u8; 128]);
+        data[..4].copy_from_slice(&len.to_le_bytes());
+        data[4..8].copy_from_slice(&opcode.to_le_bytes());
+        data[40..40 + body.len()].copy_from_slice(body);
+        data
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn length_shorter_than_the_header() {
+        let data = crafted(3, 16, &[0; 16]);
+        match AnyRequest::try_from(&data[..56]) {
+            Err(RequestError::BadLength(16)) => (),
+            _ => panic!("Unexpected request parsing result"),
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn argument_sizes_that_disagree_are_insufficient_data() {
+        let mut write = [0u8; 44];
+        write[16..20].copy_from_slice(&8u32.to_le_bytes());
+        let mut ioctl = [0u8; 32];
+        ioctl[24..28].copy_from_slice(&16u32.to_le_bytes());
+        for (opcode, body) in [(16, &write[..]), (39, &ioctl[..])] {
+            let len = 40 + body.len();
+            let data = crafted(opcode, len as u32, body);
+            let req = AnyRequest::try_from(&data[..len]).unwrap();
+            assert!(
+                matches!(req.operation(), Err(RequestError::InsufficientData)),
+                "opcode {opcode}"
+            );
         }
     }
 }

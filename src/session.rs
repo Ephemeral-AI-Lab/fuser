@@ -8,32 +8,50 @@
 pub(crate) mod lifecycle;
 
 use std::borrow::Cow;
+#[cfg(not(target_os = "wasi"))]
 use std::fs::File;
 use std::io;
+#[cfg(not(target_os = "wasi"))]
 use std::os::fd::AsFd;
+#[cfg(not(target_os = "wasi"))]
 use std::os::fd::BorrowedFd;
+#[cfg(not(target_os = "wasi"))]
 use std::os::fd::OwnedFd;
+#[cfg(not(target_os = "wasi"))]
 use std::path::Path;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::thread::{self};
 
+#[cfg(target_os = "wasi")]
+use crate::wasi::nix;
+#[cfg(target_os = "wasi")]
+use crate::wasi::nix::unistd::{Uid, geteuid};
 use log::debug;
 use log::error;
+#[cfg(not(target_os = "wasi"))]
 use log::info;
 use log::warn;
+#[cfg(not(target_os = "wasi"))]
 use nix::unistd::Uid;
+#[cfg(not(target_os = "wasi"))]
 use nix::unistd::geteuid;
-use parking_lot::Mutex;
+#[cfg(not(target_os = "wasi"))]
+use parking_lot::{Mutex, MutexGuard};
+#[cfg(target_os = "wasi")]
+use std::sync::{Mutex, MutexGuard};
 
 use crate::Errno;
 use crate::Filesystem;
 use crate::KernelConfig;
+#[cfg(not(target_os = "wasi"))]
 use crate::MountOption;
 use crate::ReplyEmpty;
 use crate::Request;
 use crate::channel::Channel;
 use crate::channel::ChannelSender;
+use crate::channel::Transport;
+#[cfg(not(target_os = "wasi"))]
 use crate::dev_fuse::DevFuse;
 use crate::ll;
 use crate::ll::Operation;
@@ -43,6 +61,7 @@ use crate::ll::flags::init_flags::InitFlags;
 use crate::ll::fuse_abi as abi;
 use crate::mnt::Mount;
 use crate::mnt::mount_options::Config;
+#[cfg(not(target_os = "wasi"))]
 use crate::mnt::mount_options::check_option_conflicts;
 use crate::notify::Notifier;
 use crate::read_buf::FuseReadBuf;
@@ -50,6 +69,16 @@ use crate::reply::Reply;
 use crate::reply::ReplyRaw;
 use crate::reply::ReplySender;
 use crate::request::RequestWithSender;
+
+/// The WASI parking_lot backend on stable Rust cannot park a thread.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    #[cfg(target_os = "wasi")]
+    return mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(not(target_os = "wasi"))]
+    mutex.lock()
+}
 
 /// The max size of write requests from the kernel. The absolute minimum is 4k,
 /// FUSE recommends at least 128k, max 16M. The FUSE default is 16M on macOS
@@ -108,7 +137,7 @@ struct UmountOnDrop {
 
 impl UmountOnDrop {
     fn umount(&self) -> io::Result<()> {
-        if let Some(mount) = self.mount.lock().take() {
+        if let Some(mount) = lock(&self.mount).take() {
             mount.umount()?;
         }
         Ok(())
@@ -146,9 +175,14 @@ pub struct Session<FS: Filesystem> {
     pub(crate) config: Config,
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl<FS: Filesystem> AsFd for Session<FS> {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        self.ch.as_fd()
+        match self.ch.device() {
+            Some(device) => device.as_fd(),
+            // Only `RemoteSession` holds a transport, and it never exposes its Session.
+            None => unreachable!("a Session always holds a device channel"),
+        }
     }
 }
 
@@ -166,6 +200,7 @@ impl<FS: Filesystem> Session<FS> {
     /// Create a new session by mounting the given filesystem to the given mountpoint
     /// # Errors
     /// Returns an error if the options are incorrect, or if the fuse device can't be mounted.
+    #[cfg(not(target_os = "wasi"))]
     pub fn new<P: AsRef<Path>>(
         filesystem: FS,
         mountpoint: P,
@@ -211,6 +246,7 @@ impl<FS: Filesystem> Session<FS> {
 
     /// Wrap an existing /dev/fuse file descriptor. This doesn't mount the
     /// filesystem anywhere; that must be done separately.
+    #[cfg(not(target_os = "wasi"))]
     pub fn from_fd(
         filesystem: FS,
         fd: OwnedFd,
@@ -238,12 +274,55 @@ impl<FS: Filesystem> Session<FS> {
         Ok(session)
     }
 
+    /// Serve over a [`Transport`] instead of a local `/dev/fuse` descriptor.
+    ///
+    /// The far side owns the device and the mount, so this mounts nothing
+    /// and dropping the session unmounts nothing; the result is a
+    /// [`RemoteSession`], which has no descriptor. The INIT handshake is
+    /// read from the transport before this returns.
+    ///
+    /// # Errors
+    /// `InvalidInput` if `config.clone_fd` is set: every receive loop shares
+    /// the one transport. Any handshake error, including an INIT that does
+    /// not parse (`InvalidData`) or the transport's own receive error.
+    pub fn from_transport(
+        filesystem: FS,
+        transport: Arc<dyn Transport>,
+        acl: SessionACL,
+        config: Config,
+    ) -> io::Result<RemoteSession<FS>> {
+        if config.clone_fd {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "clone_fd needs a device channel",
+            ));
+        }
+        let mut session = Session {
+            filesystem: FilesystemHolder {
+                fs: Some(filesystem),
+            },
+            ch: Channel::Remote(transport),
+            mount: UmountOnDrop {
+                mount: Arc::new(Mutex::new(None)),
+            },
+            allowed: acl,
+            session_owner: geteuid(),
+            proto_version: None,
+            receive_buffer: crate::read_buf::BUFFER_SIZE,
+            config,
+        };
+
+        session.handshake()?;
+
+        Ok(RemoteSession { session })
+    }
+
     /// Run the session loop in a background thread. If the returned handle is dropped,
     /// the filesystem is unmounted and the given session ends.
     pub fn spawn(self) -> io::Result<BackgroundSession> {
         let sender = self.ch.sender();
         // Take the fuse_session, so that we can unmount it
-        let mount = std::mem::take(&mut *self.mount.mount.lock());
+        let mount = lock(&self.mount.mount).take();
         let guard = thread::Builder::new()
             .name("fuser-bg".to_string())
             .spawn(move || self.run())?;
@@ -274,7 +353,7 @@ impl<FS: Filesystem> Session<FS> {
 
         let n_threads = config.n_threads.unwrap_or(1);
 
-        if !cfg!(target_os = "linux") && n_threads != 1 {
+        if !cfg!(any(target_os = "linux", target_os = "wasi")) && n_threads != 1 {
             // TODO: check whether it works on macOS/FreeBSD and enable if it works.
             return Err(io::Error::other(
                 "n_threads != 1 is only supported on Linux",
@@ -515,6 +594,51 @@ impl<FS: Filesystem> Session<FS> {
     }
 }
 
+/// A session served over a [`Transport`], made by [`Session::from_transport`].
+///
+/// It mounted nothing and owns no `/dev/fuse` descriptor, so unlike
+/// [`Session`] it has no `AsFd` and no unmount: the far side owns the mount.
+/// Passthrough is refused with `Unsupported`.
+///
+/// ```compile_fail
+/// fn device<T: std::os::fd::AsFd>(_: &T) {}
+/// fn remote<FS: fuser::Filesystem>(session: &fuser::RemoteSession<FS>) {
+///     device(session);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct RemoteSession<FS: Filesystem> {
+    session: Session<FS>,
+}
+
+impl<FS: Filesystem> RemoteSession<FS> {
+    /// Prepare an observable receiver lifecycle without starting its threads.
+    /// See [`Session::into_runner`].
+    pub fn into_runner(self) -> lifecycle::SessionRunner<FS> {
+        self.session.into_runner()
+    }
+
+    /// Run the receive loops until they end. `ENODEV` from the transport
+    /// ends a loop cleanly; any other error ends the session with it.
+    /// See [`Session::run`].
+    /// # Errors
+    /// Returns any final error when the session comes to an end.
+    pub fn run(self) -> io::Result<()> {
+        self.session.run()
+    }
+
+    /// Run the session loop in a background thread. Dropping the returned
+    /// handle unmounts nothing. See [`Session::spawn`].
+    pub fn spawn(self) -> io::Result<BackgroundSession> {
+        self.session.spawn()
+    }
+
+    /// Returns an object that sends notifications through the transport.
+    pub fn notifier(&self) -> Notifier {
+        self.session.notifier()
+    }
+}
+
 #[derive(Debug)]
 /// A thread-safe object that can be used to unmount a Filesystem
 pub struct SessionUnmounter {
@@ -524,7 +648,7 @@ pub struct SessionUnmounter {
 impl SessionUnmounter {
     /// Unmount the filesystem
     pub fn unmount(&mut self) -> io::Result<()> {
-        if let Some(mount) = std::mem::take(&mut *self.mount.lock()) {
+        if let Some(mount) = lock(&self.mount).take() {
             mount.umount()?;
         }
         Ok(())
@@ -616,5 +740,359 @@ impl BackgroundSession {
                     "filesystem background thread panicked",
                 )
             })?
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use std::io;
+    use std::sync::Arc;
+
+    use nix::errno::Errno;
+
+    use super::Session;
+    use super::SessionACL;
+    use crate::Config;
+    use crate::FileHandle;
+    use crate::Filesystem;
+    use crate::INodeNo;
+    use crate::KernelConfig;
+    use crate::LockOwner;
+    use crate::OpenFlags;
+    use crate::ReplyWrite;
+    use crate::Request;
+    use crate::WriteFlags;
+    use crate::channel::tests::Scripted;
+
+    /// Answers a well-formed WRITE with `EROFS`, so a parse failure's
+    /// `ENOSYS` is told apart; negotiates a small `max_write`.
+    #[derive(Debug)]
+    struct Fs;
+    impl Filesystem for Fs {
+        fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+            config
+                .set_max_write(4096)
+                .map_err(|_| io::Error::other("max_write"))?;
+            Ok(())
+        }
+        fn write(
+            &self,
+            _req: &Request,
+            _ino: INodeNo,
+            _fh: FileHandle,
+            _offset: u64,
+            _data: &[u8],
+            _write_flags: WriteFlags,
+            _flags: OpenFlags,
+            _lock_owner: Option<LockOwner>,
+            reply: ReplyWrite,
+        ) {
+            reply.error(crate::Errno::EROFS);
+        }
+    }
+
+    const INIT: u32 = 26;
+
+    /// A request whose header claims `len` bytes (little-endian layout).
+    fn message(len: u32, opcode: u32, unique: u64, body: &[u8]) -> Vec<u8> {
+        let mut message = Vec::with_capacity(40 + body.len());
+        message.extend_from_slice(&len.to_le_bytes());
+        message.extend_from_slice(&opcode.to_le_bytes());
+        message.extend_from_slice(&unique.to_le_bytes());
+        message.extend_from_slice(&[0; 24]); // nodeid, uid, gid, pid, padding
+        message.extend_from_slice(body);
+        message
+    }
+
+    fn request(opcode: u32, unique: u64, body: &[u8]) -> Vec<u8> {
+        message(40 + body.len() as u32, opcode, unique, body)
+    }
+
+    /// An INIT body: version, max_readahead, then zeros up to `size` bytes.
+    fn init_body(major: u32, minor: u32, max_readahead: u32, size: usize) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&major.to_le_bytes());
+        body.extend_from_slice(&minor.to_le_bytes());
+        body.extend_from_slice(&max_readahead.to_le_bytes());
+        body.resize(size, 0);
+        body
+    }
+
+    /// FUSE_INIT, ABI 7.8, unique 0xdeadbeefbaadd00d.
+    fn init_request() -> Vec<u8> {
+        request(INIT, 0xdead_beef_baad_d00d, &init_body(7, 8, 4096, 64))
+    }
+
+    /// (unique, error) of a sent reply.
+    fn answer(reply: &[u8]) -> (u64, i32) {
+        (
+            u64::from_le_bytes(reply[8..16].try_into().unwrap()),
+            i32::from_le_bytes(reply[4..8].try_into().unwrap()),
+        )
+    }
+
+    fn handshake(script: Vec<nix::Result<Vec<u8>>>) -> (io::Result<()>, Arc<Scripted>) {
+        let transport = Scripted::new(script);
+        let made =
+            Session::from_transport(Fs, transport.clone(), SessionACL::All, Config::default());
+        (made.map(drop), transport)
+    }
+
+    /// Serves `script` after a good INIT on `loops` receive loops; returns
+    /// every loop's result (a panic fails the test) and the replies sent
+    /// after the INIT reply.
+    fn serve(
+        loops: usize,
+        script: Vec<nix::Result<Vec<u8>>>,
+    ) -> (Vec<io::Result<()>>, Vec<Vec<u8>>) {
+        let mut steps = vec![Ok(init_request())];
+        steps.extend(script);
+        let transport = Scripted::new(steps);
+        let config = Config {
+            n_threads: Some(loops),
+            ..Config::default()
+        };
+        let session =
+            Session::from_transport(Fs, transport.clone(), SessionACL::All, config).unwrap();
+        let outcome = session.into_runner().run();
+        assert!(outcome.startup_error.is_none(), "{outcome:?}");
+        assert_eq!(outcome.receivers.len(), loops);
+        let results = outcome
+            .receivers
+            .into_iter()
+            .map(|receiver| match receiver.result {
+                Ok(result) => result,
+                Err(_) => panic!("receive loop {} panicked", receiver.index),
+            })
+            .collect();
+        let sent = transport.sent.lock().unwrap()[1..].to_vec();
+        (results, sent)
+    }
+
+    #[test]
+    fn from_transport_handshakes_over_the_transport() {
+        let (made, transport) = handshake(vec![Ok(init_request())]);
+        made.unwrap();
+        let sent = transport.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "one INIT reply");
+        assert_eq!(
+            answer(&sent[0]),
+            (0xdead_beef_baad_d00d, 0),
+            "INIT accepted"
+        );
+    }
+
+    #[test]
+    fn from_transport_refuses_clone_fd() {
+        let config = Config {
+            clone_fd: true,
+            ..Config::default()
+        };
+        let transport = Scripted::new(vec![Ok(init_request())]);
+        let refused =
+            Session::from_transport(Fs, transport.clone(), SessionACL::All, config).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            transport.receives.lock().unwrap().len(),
+            1,
+            "nothing received"
+        );
+    }
+
+    #[test]
+    fn from_transport_does_not_retry_a_receive() {
+        let (made, transport) = handshake(vec![Err(Errno::EINTR), Ok(init_request())]);
+        assert_eq!(made.unwrap_err().raw_os_error(), Some(Errno::EINTR as i32));
+        assert!(transport.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn from_transport_device_end_during_handshake() {
+        let (made, _) = handshake(Vec::new());
+        assert_eq!(made.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn malformed_init_fails_the_handshake() {
+        let cases = [
+            ("empty", Vec::new()),
+            ("truncated header", init_request()[..20].to_vec()),
+            (
+                "length shorter than the header",
+                message(0, INIT, 1, &init_body(7, 8, 0, 64)),
+            ),
+            (
+                "length beyond the data",
+                message(400, INIT, 1, &init_body(7, 8, 0, 64)),
+            ),
+            (
+                "body shorter than ABI 7.6",
+                request(INIT, 1, &init_body(7, 8, 0, 15)),
+            ),
+        ];
+        for (case, init) in cases {
+            let (made, _) = handshake(vec![Ok(init)]);
+            assert_eq!(
+                made.unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_init_sizes_handshake() {
+        let cases = [
+            ("ABI 7.6 minimum", init_body(7, 6, 4096, 16)),
+            ("longer than fuse_init_in", init_body(7, 31, 4096, 200)),
+            ("odd length", init_body(7, 8, 4096, 37)),
+            ("max_readahead u32::MAX", init_body(7, 31, u32::MAX, 64)),
+        ];
+        for (case, body) in cases {
+            let (made, transport) = handshake(vec![Ok(request(INIT, 3, &body))]);
+            made.unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(answer(&transport.sent.lock().unwrap()[0]), (3, 0), "{case}");
+        }
+    }
+
+    #[test]
+    fn unsupported_or_missing_init_is_refused() {
+        let (made, transport) = handshake(vec![Ok(request(INIT, 4, &init_body(6, 0, 0, 64)))]);
+        assert_eq!(made.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            answer(&transport.sent.lock().unwrap()[0]),
+            (4, -libc::EPROTO)
+        );
+        let getattr = request(3, 5, &[0; 16]);
+        let (made, transport) = handshake(vec![Ok(getattr)]);
+        assert_eq!(made.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(answer(&transport.sent.lock().unwrap()[0]), (5, -libc::EIO));
+    }
+
+    #[test]
+    fn malformed_request_ends_the_session_with_an_error() {
+        let cases = [
+            ("empty", Vec::new()),
+            ("truncated header", request(3, 7, &[0; 16])[..30].to_vec()),
+            (
+                "length shorter than the header",
+                message(16, 3, 7, &[0; 16]),
+            ),
+            ("length beyond the data", message(4000, 3, 7, &[0; 16])),
+        ];
+        for (case, malformed) in cases {
+            let (results, sent) = serve(1, vec![Ok(malformed), Ok(request(3, 8, &[0; 16]))]);
+            let error = results[0].as_ref().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{case}");
+            assert!(sent.is_empty(), "{case}: nothing after it is served");
+        }
+        let (results, _) = serve(1, vec![Ok(vec![0; 9000])]);
+        let error = results[0].as_ref().unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EPROTO),
+            "beyond the buffer"
+        );
+    }
+
+    #[test]
+    fn malformed_arguments_fail_only_their_request() {
+        let mut write = vec![0; 40];
+        write[16..20].copy_from_slice(&8u32.to_le_bytes());
+        let mut short_write = write.clone();
+        short_write.extend_from_slice(&[1; 4]);
+        write.extend_from_slice(&[1; 8]);
+        let mut ioctl = vec![0; 32];
+        ioctl[24..28].copy_from_slice(&16u32.to_le_bytes());
+        let mut forget = vec![0; 8];
+        forget[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let script = vec![
+            Ok(request(9999, 1, &[])),                     // unknown opcode
+            Ok(request(16, 2, &short_write)),              // WRITE: size 8, 4 bytes
+            Ok(request(39, 3, &ioctl)),                    // IOCTL: in_size 16, no data
+            Ok(request(42, 4, &forget)),                   // BATCH_FORGET: u32::MAX entries
+            Ok(request(INIT, 5, &init_body(7, 8, 0, 64))), // a second INIT
+            Ok(request(16, 6, &write)),                    // a good WRITE reaches the filesystem
+        ];
+        let (results, sent) = serve(1, script);
+        results[0].as_ref().unwrap();
+        let answers: Vec<_> = sent.iter().map(|reply| answer(reply)).collect();
+        assert_eq!(
+            answers,
+            vec![
+                (1, -libc::ENOSYS),
+                (2, -libc::ENOSYS),
+                (3, -libc::ENOSYS),
+                (4, -libc::ENOSYS),
+                (5, -libc::EIO),
+                (6, -libc::EROFS),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_setxattr_fails_only_its_request() {
+        let mut setxattr = vec![0; 8];
+        setxattr[..4].copy_from_slice(&8u32.to_le_bytes());
+        setxattr.extend_from_slice(b"user.a\0abc"); // 3 bytes of value, not 8
+        let (results, sent) = serve(1, vec![Ok(request(21, 1, &setxattr))]);
+        results[0].as_ref().unwrap();
+        assert_eq!(answer(&sent[0]), (1, -libc::ENOSYS));
+    }
+
+    /// Runs `script` after a good INIT on `loops` receive loops with
+    /// [`RemoteSession::run`](super::RemoteSession::run), which joins every loop
+    /// and returns the first error (a receiver panic would be `Other`).
+    #[cfg(target_os = "linux")]
+    fn run(loops: usize, script: Vec<nix::Result<Vec<u8>>>) -> (io::Result<()>, Vec<Vec<u8>>) {
+        let mut steps = vec![Ok(init_request())];
+        steps.extend(script);
+        let transport = Scripted::new(steps);
+        let config = Config {
+            n_threads: Some(loops),
+            ..Config::default()
+        };
+        let session =
+            Session::from_transport(Fs, transport.clone(), SessionACL::All, config).unwrap();
+        let result = session.run();
+        let sent = transport.sent.lock().unwrap()[1..].to_vec();
+        (result, sent)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn device_end_ends_every_loop_cleanly() {
+        let (result, sent) = run(2, vec![Ok(request(16, 1, &[0; 40]))]);
+        result.unwrap();
+        assert_eq!(answer(&sent[0]), (1, -libc::EROFS));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_error_ends_a_loop_with_that_error() {
+        let (result, _) = run(2, vec![Err(Errno::ENOTCONN)]);
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOTCONN));
+        let (results, _) = serve(1, vec![Err(Errno::EIO)]);
+        let error = results[0].as_ref().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn remote_session_runs_and_notifies_without_a_descriptor() {
+        let transport = Scripted::new(vec![Ok(init_request()), Err(Errno::ENOTCONN)]);
+        let session =
+            Session::from_transport(Fs, transport.clone(), SessionACL::All, Config::default())
+                .unwrap();
+        session.notifier().inval_inode(INodeNo(9), 0, 0).unwrap();
+        let notification = transport.sent.lock().unwrap()[1].clone();
+        assert_eq!(answer(&notification), (0, 2), "FUSE_NOTIFY_INVAL_INODE");
+        let ended = session.run().unwrap_err();
+        assert_eq!(ended.raw_os_error(), Some(libc::ENOTCONN));
+
+        let transport = Scripted::new(vec![Ok(init_request())]);
+        let session =
+            Session::from_transport(Fs, transport, SessionACL::All, Config::default()).unwrap();
+        session.spawn().unwrap().join().unwrap();
     }
 }

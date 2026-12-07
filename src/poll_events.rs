@@ -1,6 +1,8 @@
 use std::fmt::Display;
 use std::fmt::Formatter;
 
+#[cfg(target_os = "wasi")]
+use crate::wasi::libc;
 use bitflags::bitflags;
 
 bitflags! {

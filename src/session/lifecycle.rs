@@ -7,9 +7,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use parking_lot::{Condvar, Mutex};
+#[cfg(not(target_os = "wasi"))]
+use parking_lot::Condvar;
+#[cfg(target_os = "wasi")]
+use std::sync::Condvar;
 
-use super::{FilesystemHolder, Session, SessionEventLoop};
+use super::{FilesystemHolder, Mutex, MutexGuard, Session, SessionEventLoop, lock};
 use crate::Filesystem;
 
 /// Monotonic phase of one original session run.
@@ -78,8 +81,41 @@ impl Shared {
         self.changed(state);
     }
 
+    fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        #[cfg(target_os = "wasi")]
+        return self
+            .changed
+            .wait(state)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let mut state = state;
+            self.changed.wait(&mut state);
+            state
+        }
+    }
+
+    fn wait_for<'a>(
+        &self,
+        state: MutexGuard<'a, State>,
+        remaining: Duration,
+    ) -> MutexGuard<'a, State> {
+        #[cfg(target_os = "wasi")]
+        return self
+            .changed
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+        #[cfg(not(target_os = "wasi"))]
+        {
+            let mut state = state;
+            self.changed.wait_for(&mut state, remaining);
+            state
+        }
+    }
+
     fn stopping(&self) {
-        let mut state = self.state.lock();
+        let mut state = lock(&self.state);
         state.snapshot.phase = SessionPhase::Stopping;
         self.changed(&mut state);
     }
@@ -92,7 +128,7 @@ pub struct SessionMonitor(Arc<Shared>);
 impl SessionMonitor {
     /// Observe current lifecycle state without changing it.
     pub fn snapshot(&self) -> SessionSnapshot {
-        self.0.state.lock().snapshot
+        lock(&self.0.state).snapshot
     }
 
     /// Wait for a different revision or the caller's observation deadline.
@@ -100,13 +136,13 @@ impl SessionMonitor {
     /// disposes the runner and is not a Ready or joined receipt.
     pub fn wait_for_change(&self, revision: u64, timeout: Duration) -> SessionSnapshot {
         let start = Instant::now();
-        let mut state = self.0.state.lock();
+        let mut state = lock(&self.0.state);
         while state.snapshot.revision == revision {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 break;
             }
-            self.0.changed.wait_for(&mut state, remaining);
+            state = self.0.wait_for(state, remaining);
         }
         state.snapshot
     }
@@ -115,7 +151,7 @@ impl SessionMonitor {
     /// Prepared/Starting on return means the observation deadline expired.
     pub fn wait_ready(&self, timeout: Duration) -> SessionSnapshot {
         let start = Instant::now();
-        let mut state = self.0.state.lock();
+        let mut state = lock(&self.0.state);
         while matches!(
             state.snapshot.phase,
             SessionPhase::Prepared | SessionPhase::Starting
@@ -124,7 +160,7 @@ impl SessionMonitor {
             if remaining.is_zero() {
                 break;
             }
-            self.0.changed.wait_for(&mut state, remaining);
+            state = self.0.wait_for(state, remaining);
         }
         state.snapshot
     }
@@ -240,14 +276,14 @@ impl<FS: Filesystem> SessionRunner<FS> {
         let shared = &monitor.0;
         let n = config.n_threads.unwrap_or(1);
         {
-            let mut state = shared.state.lock();
+            let mut state = lock(&shared.state);
             state.snapshot.phase = SessionPhase::Starting;
             shared.changed(&mut state);
         }
         let mut filesystem = Arc::new(filesystem);
         let mut threads = Vec::new();
         let mut startup_error = None;
-        if n == 0 || (!cfg!(target_os = "linux") && n != 1) {
+        if n == 0 || (!cfg!(any(target_os = "linux", target_os = "wasi")) && n != 1) {
             startup_error = Some(io::Error::other("unsupported receiver count"));
         } else {
             for index in 0..n {
@@ -287,7 +323,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
                     }) {
                     Ok(thread) => {
                         threads.push((index, thread));
-                        let mut state = shared.state.lock();
+                        let mut state = lock(&shared.state);
                         state.snapshot.created += 1;
                         shared.changed(&mut state);
                     }
@@ -301,7 +337,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
         if startup_error.is_some() {
             shared.stopping();
         } else {
-            let mut state = shared.state.lock();
+            let mut state = lock(&shared.state);
             state.spawning_done = true;
             shared.serving(&mut state);
         }
@@ -309,7 +345,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
         for (index, thread) in threads {
             let result = thread.join();
             receivers.push(ReceiverOutcome { index, result });
-            let mut state = shared.state.lock();
+            let mut state = lock(&shared.state);
             state.snapshot.joined += 1;
             shared.changed(&mut state);
         }
@@ -320,7 +356,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
             Ok(())
         }));
         {
-            let mut state = shared.state.lock();
+            let mut state = lock(&shared.state);
             state.snapshot.phase = SessionPhase::Joined;
             shared.changed(&mut state);
         }
@@ -337,11 +373,11 @@ struct ReceiverGuard(SessionMonitor);
 impl ReceiverGuard {
     fn enter(&self) -> io::Result<()> {
         let shared = &self.0.0;
-        let mut state = shared.state.lock();
+        let mut state = lock(&shared.state);
         state.snapshot.entered += 1;
         shared.serving(&mut state);
         while state.snapshot.phase == SessionPhase::Starting {
-            shared.changed.wait(&mut state);
+            state = shared.wait(state);
         }
         if state.snapshot.phase == SessionPhase::Serving {
             Ok(())
@@ -357,7 +393,7 @@ impl ReceiverGuard {
 impl Drop for ReceiverGuard {
     fn drop(&mut self) {
         let shared = &self.0.0;
-        let mut state = shared.state.lock();
+        let mut state = lock(&shared.state);
         state.snapshot.exited += 1;
         state.snapshot.phase = SessionPhase::Stopping;
         shared.changed(&mut state);

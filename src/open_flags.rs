@@ -1,3 +1,5 @@
+#[cfg(target_os = "wasi")]
+use crate::wasi::libc;
 use std::fmt;
 use std::fmt::Formatter;
 use std::fmt::LowerHex;

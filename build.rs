@@ -7,6 +7,12 @@ fn main() {
     let target_os =
         std::env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS should be set");
 
+    // wasm32-wasip1-threads (LayerFS #895): no mount implementation; only
+    // `Session::from_transport` serves.
+    if target_os == "wasi" {
+        return;
+    }
+
     if matches!(
         target_os.as_str(),
         "linux" | "freebsd" | "dragonfly" | "openbsd" | "netbsd"

@@ -26,18 +26,22 @@ build = "build.rs"
 
 [dependencies]
 bitflags = "2.9"
-libc = "0.2.51"
 log = "0.4.6"
 memchr = "2.7.2"
 num_enum = "0.7.5"
 page_size = "0.6.0"
-parking_lot = "0.12"
 ref-cast = "1.0.25"
 serde = { version = "1.0.102", features = ["std", "derive"], optional = true }
 smallvec = "1.6.1"
 async-trait = { version = "0.1", optional = true }
 tokio = { version = "1.48.0", features = ["rt", "rt-multi-thread"], optional = true }
 zerocopy = { version = "0.8", features = ["derive"] }
+
+# No libc constants or nix on wasm32-wasip1-threads (LayerFS #895): only the
+# transport session serves there, with Linux values from `src/wasi/`.
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+libc = "0.2.51"
+parking_lot = "0.12"
 nix = { version = "0.31.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
 
 [dev-dependencies]

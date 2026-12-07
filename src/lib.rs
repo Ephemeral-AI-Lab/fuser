@@ -13,9 +13,11 @@
 
 use std::cmp::max;
 use std::cmp::min;
+#[cfg(not(target_os = "wasi"))]
 use std::convert::AsRef;
 use std::ffi::OsStr;
 use std::io;
+#[cfg(not(target_os = "wasi"))]
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::time::Duration;
@@ -31,6 +33,7 @@ use serde::Serialize;
 
 pub use crate::access_flags::AccessFlags;
 pub use crate::bsd_file_flags::BsdFileFlags;
+pub use crate::channel::Transport;
 use crate::forget_one::ForgetOne;
 pub use crate::ll::Errno;
 pub use crate::ll::Generation;
@@ -76,6 +79,7 @@ pub use crate::reply::ReplyXattr;
 pub use crate::request_param::Request;
 pub use crate::session::BackgroundSession;
 use crate::session::MAX_WRITE_SIZE;
+pub use crate::session::RemoteSession;
 pub use crate::session::Session;
 pub use crate::session::SessionACL;
 pub use crate::session::SessionUnmounter;
@@ -92,6 +96,7 @@ mod dev_fuse;
 pub mod experimental;
 mod forget_one;
 mod ll;
+#[cfg_attr(target_os = "wasi", path = "mnt/wasi.rs")]
 mod mnt;
 mod notify;
 mod open_flags;
@@ -104,6 +109,8 @@ mod request;
 mod request_param;
 mod session;
 mod time;
+#[cfg(target_os = "wasi")]
+pub mod wasi;
 
 /// We generally support async reads
 #[cfg(not(target_os = "macos"))]
@@ -149,6 +156,7 @@ pub enum FileType {
 
 impl FileType {
     /// Convert std `FileType` to fuser `FileType`.
+    #[cfg(not(target_os = "wasi"))]
     pub fn from_std(file_type: std::fs::FileType) -> Option<Self> {
         if file_type.is_file() {
             Some(FileType::RegularFile)
@@ -389,7 +397,13 @@ impl KernelConfig {
     }
 
     fn max_pages(&self) -> u16 {
-        ((max(self.max_write, self.max_readahead) - 1) / page_size::get() as u32) as u16 + 1
+        // max_readahead comes from the INIT request: saturate rather than overflow.
+        #[cfg(not(target_os = "wasi"))]
+        let page = page_size::get();
+        #[cfg(target_os = "wasi")]
+        let page = wasi::libc::PAGE_SIZE;
+        let pages = (max(self.max_write, self.max_readahead) - 1) / page as u32 + 1;
+        u16::try_from(pages).unwrap_or(u16::MAX)
     }
 }
 
@@ -1051,6 +1065,7 @@ pub trait Filesystem: Send + Sync + 'static {
 /// # Errors
 /// Returns an error if the options are incorrect, or if the fuse device can't be mounted,
 /// and any final error when the session comes to an end.
+#[cfg(not(target_os = "wasi"))]
 pub fn mount<FS: Filesystem, P: AsRef<Path>>(
     filesystem: FS,
     mountpoint: P,
@@ -1068,6 +1083,7 @@ pub fn mount<FS: Filesystem, P: AsRef<Path>>(
 /// NOTE: This is the corresponding function to mount2.
 /// # Errors
 /// Returns an error if the options are incorrect, or if the fuse device can't be mounted.
+#[cfg(not(target_os = "wasi"))]
 pub fn spawn_mount<'a, FS: Filesystem + Send + 'static + 'a, P: AsRef<Path>>(
     filesystem: FS,
     mountpoint: P,

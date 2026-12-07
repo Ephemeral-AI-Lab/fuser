@@ -202,7 +202,7 @@ impl Filesystem for ForkPassthroughFs {
                 let mut buf = [0u8; 4];
                 self.socket.send(FILE.as_bytes())?;
                 self.socket.recv(&mut buf)?;
-                Ok(unsafe { reply.wrap_backing(u32::from_ne_bytes(buf)) })
+                unsafe { reply.wrap_backing(u32::from_ne_bytes(buf)) }
             })
             .unwrap();
 

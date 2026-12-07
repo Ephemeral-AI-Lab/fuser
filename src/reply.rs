@@ -71,7 +71,7 @@ impl ReplySender {
     }
 
     /// Wraps a raw backing file ID
-    pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
+    pub(crate) unsafe fn wrap_backing(&self, id: u32) -> std::io::Result<BackingId> {
         match self {
             ReplySender::Channel(sender) => unsafe { sender.wrap_backing(id) },
             #[cfg(test)]
@@ -367,6 +367,10 @@ impl ReplyOpen {
     /// Registers a fd for passthrough, returning a `BackingId`.  Once you have the backing ID,
     /// you can pass it as the 3rd parameter of [`ReplyOpen::opened_passthrough()`]. This is done in
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
+    ///
+    /// # Errors
+    ///
+    /// The ioctl's error, or `Unsupported` for a [`RemoteSession`](crate::RemoteSession).
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
         // TODO: assert passthrough capability is enabled.
         self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
@@ -380,11 +384,16 @@ impl ReplyOpen {
     /// the returned `BackingId` is dropped. You may reobtain ownership of the backing ID by calling
     /// [`BackingId::into_raw()`].
     ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a [`RemoteSession`](crate::RemoteSession), which has no device to own
+    /// the ID; the ID is left as it was.
+    ///
     /// # Safety
     ///
     /// The given ID must be open and belong to this FUSE session, and may not be closed while the
     /// returned `BackingId` instance is still live.
-    pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
+    pub unsafe fn wrap_backing(&self, id: u32) -> std::io::Result<BackingId> {
         // TODO: assert passthrough capability is enabled.
         unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
     }
@@ -526,6 +535,10 @@ impl ReplyCreate {
     /// Registers a fd for passthrough, returning a `BackingId`.  Once you have the backing ID,
     /// you can pass it as the 6th parameter of `ReplyCreate::created_passthrough()`.  This is done in
     /// two separate steps because you must reuse backing IDs for the same inode for all open file handles.
+    ///
+    /// # Errors
+    ///
+    /// The ioctl's error, or `Unsupported` for a [`RemoteSession`](crate::RemoteSession).
     pub fn open_backing(&self, fd: impl std::os::fd::AsFd) -> std::io::Result<BackingId> {
         self.reply.sender.as_ref().unwrap().open_backing(fd.as_fd())
     }
@@ -538,11 +551,16 @@ impl ReplyCreate {
     /// the returned `BackingId` is dropped. You may reobtain ownership of the backing ID by calling
     /// [`BackingId::into_raw()`].
     ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a [`RemoteSession`](crate::RemoteSession), which has no device to own
+    /// the ID; the ID is left as it was.
+    ///
     /// # Safety
     ///
     /// The given ID must be open and belong to this FUSE session, and may not be closed while the
     /// returned `BackingId` instance is still live.
-    pub unsafe fn wrap_backing(&self, id: u32) -> BackingId {
+    pub unsafe fn wrap_backing(&self, id: u32) -> std::io::Result<BackingId> {
         // TODO: assert passthrough capability is enabled.
         unsafe { self.reply.sender.as_ref().unwrap().wrap_backing(id) }
     }
@@ -779,6 +797,22 @@ impl ReplyDirectoryPlus {
             attr.into(),
             *ttl,
         ))
+    }
+
+    /// Add a name without an entry (node id 0): the kernel lists it but links
+    /// no inode and counts no lookup for it; it looks the name up itself when
+    /// it needs the inode. Returns true if the buffer is full.
+    #[must_use]
+    pub fn add_name<T: AsRef<OsStr>>(
+        &mut self,
+        ino: INodeNo,
+        offset: u64,
+        kind: FileType,
+        name: T,
+    ) -> bool {
+        let name = name.as_ref();
+        self.buf
+            .push_name(&DirEntry::new(ino, DirEntOffset(offset), kind, name))
     }
 
     /// Reply to a request with the filled directory buffer
@@ -1231,6 +1265,82 @@ mod test {
         let mut reply = ReplyDirectory::new(ll::RequestId(0xdeadbeef), sender, 4096);
         assert!(!reply.add(INodeNo(0xaabb), 1, FileType::Directory, "hello"));
         assert!(!reply.add(INodeNo(0xccdd), 2, FileType::RegularFile, "world.rs"));
+        reply.ok();
+    }
+
+    #[test]
+    fn reply_directory_plus_entry_and_name() {
+        let time = UNIX_EPOCH + Duration::new(0x1234, 0x5678);
+        let ttl = Duration::new(0x8765, 0x4321);
+        let attr = FileAttr {
+            ino: INodeNo(0x11),
+            size: 0x22,
+            blocks: 0x33,
+            atime: time,
+            mtime: time,
+            ctime: time,
+            crtime: time,
+            kind: FileType::RegularFile,
+            perm: 0o644,
+            nlink: 0x55,
+            uid: 0x66,
+            gid: 0x77,
+            rdev: 0x88,
+            flags: 0x99,
+            blksize: 0xbb,
+        };
+        let attr_bytes = crate::ll::reply::fuse_attr_from_attr(&attr)
+            .as_bytes()
+            .to_vec();
+        let mut body = Vec::new();
+        // An entry: node id and dirent inode are the attribute's inode.
+        for value in [0x11u64, 0xaa, 0x8765, 0x8765] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [0x4321u32, 0x4321] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(&attr_bytes);
+        for value in [0x11u64, 1] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [5u32, 8] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(b"hello");
+        body.resize(body.len().next_multiple_of(8), 0);
+        // A name only: node id 0 and an all-zero entry; the dirent as given.
+        body.resize(body.len() + 40 + attr_bytes.len(), 0);
+        for value in [0xccddu64, 2] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [8u32, 4] {
+            body.extend_from_slice(&value.to_le_bytes());
+        }
+        body.extend_from_slice(b"world.rs");
+        body.resize(body.len().next_multiple_of(8), 0);
+        let mut expected = ((16 + body.len()) as u32).to_le_bytes().to_vec();
+        expected.extend_from_slice(&0i32.to_le_bytes());
+        expected.extend_from_slice(&0xdeadbeefu64.to_le_bytes());
+        expected.extend_from_slice(&body);
+        let sender = ReplySender::Assert(AssertSender { expected });
+        let mut reply = ReplyDirectoryPlus::new(ll::RequestId(0xdeadbeef), sender, 4096);
+        assert!(!reply.add(INodeNo(0x11), 1, "hello", &ttl, &attr, ll::Generation(0xaa)));
+        assert!(!reply.add_name(INodeNo(0xccdd), 2, FileType::Directory, "world.rs"));
+        reply.ok();
+    }
+
+    #[test]
+    fn reply_directory_plus_name_that_does_not_fit() {
+        let sender = ReplySender::Assert(AssertSender {
+            expected: vec![
+                0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x00, 0x00,
+                0x00, 0x00,
+            ],
+        });
+        // 152 header bytes and an 8-byte name need 160.
+        let mut reply = ReplyDirectoryPlus::new(ll::RequestId(0xdeadbeef), sender, 159);
+        assert!(reply.add_name(INodeNo(0xccdd), 2, FileType::Directory, "world.rs"));
         reply.ok();
     }
 

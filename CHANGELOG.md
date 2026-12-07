@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+* Add `ReplyDirectoryPlus::add_name()`: list a name in a READDIRPLUS reply without an
+  entry (node id 0), so the kernel links no inode and counts no lookup for it.
+* Add `Transport`, `RemoteSession` and `Session::from_transport()`: serve over a message
+  transport other than a local `/dev/fuse` descriptor. A `RemoteSession` mounts nothing and
+  has no descriptor (no `AsFd`, no unmount); `clone_fd` and passthrough are refused.
+* Breaking: `ReplyOpen::wrap_backing()` and `ReplyCreate::wrap_backing()` return
+  `io::Result<BackingId>`; a `RemoteSession` answers `Unsupported`.
+* Fix panics on malformed requests: a header length shorter than the header ends the session
+  with an error; a WRITE, SETXATTR or IOCTL whose sizes disagree with its data is answered
+  `ENOSYS`; an INIT `max_readahead` too large for `max_pages` saturates.
 * Fix pre-epoch fractional timestamp conversion and signed-minimum overflow.
 * Add an observable session runner with all-receiver startup tracking and
   complete join results after partial startup, receive failure or panic.

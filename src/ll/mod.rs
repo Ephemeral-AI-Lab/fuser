@@ -3,12 +3,15 @@
 mod argument;
 pub(crate) mod flags;
 pub(crate) mod fuse_abi;
+#[cfg(not(target_os = "wasi"))]
 pub(crate) mod ioctl;
 pub(crate) mod ioslice_concat;
 pub(crate) mod notify;
 pub(crate) mod reply;
 pub(crate) mod request;
 
+#[cfg(target_os = "wasi")]
+use crate::wasi::libc;
 use std::num::NonZeroI32;
 use std::time::SystemTime;
 
@@ -231,17 +234,17 @@ impl Errno {
     pub const EFTYPE: Errno = errno!(libc::EFTYPE);
 
     /// No data available
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
     pub const ENODATA: Errno = errno!(libc::ENODATA);
     #[doc = no_xattr_doc!()]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "wasi"))]
     pub const NO_XATTR: Errno = Self::ENODATA;
 
     /// Attribute not found
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "wasi")))]
     pub const ENOATTR: Errno = errno!(libc::ENOATTR);
     #[doc = no_xattr_doc!()]
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "wasi")))]
     pub const NO_XATTR: Errno = Self::ENOATTR;
 
     /// Make errno from `i32`, defaulting to `EIO` if it is not positive.
@@ -260,6 +263,13 @@ impl Errno {
 impl From<std::io::Error> for Errno {
     fn from(err: std::io::Error) -> Self {
         let errno = err.raw_os_error().unwrap_or(0);
+        // A wasm target's raw errors are WASI's; the peer needs Linux's.
+        #[cfg(target_os = "wasi")]
+        let errno = if errno > 0 {
+            libc::from_wasi(errno)
+        } else {
+            errno
+        };
         Errno::from_i32(errno)
     }
 }
