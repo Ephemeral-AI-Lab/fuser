@@ -13,7 +13,12 @@ pub struct Config {
     /// Who can access the filesystem.
     pub acl: SessionACL,
     /// Number of event loop threads. If unspecified, one thread is used.
+    /// With `io_uring`, these are service workers; each CPU also gets a ring
+    /// thread and one plain `/dev/fuse` reader remains for non-ring traffic.
     pub n_threads: Option<usize>,
+    /// Linux only: negotiate FUSE-over-io_uring for this mount. Unsupported
+    /// kernels refuse the session; there is no fallback to plain requests.
+    pub io_uring: bool,
     /// Use `FUSE_DEV_IOC_CLONE` to give each worker thread its own fd.
     /// This enables more efficient request processing
     /// when multiple threads are used. Requires Linux 4.5+.
