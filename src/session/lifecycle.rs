@@ -196,16 +196,35 @@ impl SessionOutcome {
 pub struct SessionRunner<FS: Filesystem> {
     session: Session<FS>,
     monitor: SessionMonitor,
+    #[cfg(target_os = "linux")]
+    queue_count: usize,
 }
 
 impl<FS: Filesystem> SessionRunner<FS> {
     pub(super) fn new(session: Session<FS>) -> Self {
+        #[cfg(target_os = "linux")]
+        let queue_count = if session.config.io_uring {
+            thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        } else {
+            1
+        };
         let monitor = SessionMonitor(Arc::new(Shared {
             state: Mutex::new(State {
                 snapshot: SessionSnapshot {
                     phase: SessionPhase::Prepared,
                     revision: 0,
-                    configured: session.config.n_threads.unwrap_or(1),
+                    configured: {
+                        let service = session.config.n_threads.unwrap_or(1);
+                        if session.config.io_uring {
+                            #[cfg(target_os = "linux")]
+                            let queues = queue_count;
+                            #[cfg(not(target_os = "linux"))]
+                            let queues = 1;
+                            1 + queues + service
+                        } else {
+                            service
+                        }
+                    },
                     created: 0,
                     entered: 0,
                     exited: 0,
@@ -215,7 +234,12 @@ impl<FS: Filesystem> SessionRunner<FS> {
             }),
             changed: Condvar::new(),
         }));
-        Self { session, monitor }
+        Self {
+            session,
+            monitor,
+            #[cfg(target_os = "linux")]
+            queue_count,
+        }
     }
 
     /// Retain a monitor before transferring the runner to its session owner.
@@ -226,7 +250,17 @@ impl<FS: Filesystem> SessionRunner<FS> {
     /// Run once, retain every created receiver and consume every original join.
     /// No error path automatically detaches, aborts or retries the connection.
     pub fn run(self) -> SessionOutcome {
-        let Self { session, monitor } = self;
+        #[cfg(target_os = "linux")]
+        if self.session.config.io_uring {
+            return self.run_uring();
+        }
+        self.run_plain()
+    }
+
+    fn run_plain(self) -> SessionOutcome {
+        let Self {
+            session, monitor, ..
+        } = self;
         let Session {
             filesystem,
             ch,
@@ -313,6 +347,138 @@ impl<FS: Filesystem> SessionRunner<FS> {
             state.snapshot.joined += 1;
             shared.changed(&mut state);
         }
+        let cleanup = panic::catch_unwind(AssertUnwindSafe(|| {
+            let holder: &mut FilesystemHolder<FS> = Arc::get_mut(&mut filesystem)
+                .ok_or_else(|| io::Error::other("receiver still owns filesystem after joins"))?;
+            holder.destroy();
+            Ok(())
+        }));
+        {
+            let mut state = shared.state.lock();
+            state.snapshot.phase = SessionPhase::Joined;
+            shared.changed(&mut state);
+        }
+        SessionOutcome {
+            startup_error,
+            receivers,
+            cleanup,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_uring(self) -> SessionOutcome {
+        use super::uring::{UringEventLoop, UringWorkers};
+
+        type Task = Box<dyn FnOnce(ReceiverGuard) -> io::Result<()> + Send>;
+
+        let Self {
+            session,
+            monitor,
+            queue_count,
+        } = self;
+        let Session {
+            filesystem,
+            ch,
+            mount: _mount,
+            allowed,
+            session_owner,
+            proto_version: _,
+            receive_buffer,
+            config,
+        } = session;
+        let shared = &monitor.0;
+        let service_count = config.n_threads.unwrap_or(1);
+        {
+            let mut state = shared.state.lock();
+            state.snapshot.phase = SessionPhase::Starting;
+            shared.changed(&mut state);
+        }
+        let mut filesystem = Arc::new(filesystem);
+        let plain = SessionEventLoop {
+            thread_name: "fuser-plain-0".into(),
+            ch,
+            filesystem: filesystem.clone(),
+            allowed,
+            session_owner,
+            receive_buffer,
+        };
+        let workers = UringWorkers::new(&plain);
+        let service_start = 1 + queue_count;
+        let mut startup_error = if service_count == 0 {
+            Some(io::Error::other("io_uring service worker count is zero"))
+        } else if queue_count > u16::MAX as usize {
+            Some(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CPU queue count exceeds the FUSE UAPI qid limit",
+            ))
+        } else {
+            None
+        };
+        let mut tasks: Vec<(usize, String, Task)> = Vec::new();
+        if startup_error.is_none() {
+            let mut ring_tasks = Vec::with_capacity(queue_count);
+            for qid in 0..queue_count {
+                let event_loop = UringEventLoop::new(&plain, qid as u16, workers.clone());
+                ring_tasks.push((
+                    1 + qid,
+                    format!("fuser-uring-{qid}"),
+                    Box::new(move |guard: ReceiverGuard| event_loop.run(|| guard.enter())) as Task,
+                ));
+            }
+            tasks.push((
+                0,
+                plain.thread_name.clone(),
+                Box::new(move |guard: ReceiverGuard| plain.event_loop_started(|| guard.enter())),
+            ));
+            tasks.extend(ring_tasks);
+            for index in 0..service_count {
+                let worker = workers.worker(index);
+                tasks.push((
+                    service_start + index,
+                    format!("fuser-uring-service-{index}"),
+                    Box::new(move |guard: ReceiverGuard| worker.run(|| guard.enter())),
+                ));
+            }
+        }
+        let mut threads = Vec::with_capacity(tasks.len());
+        for (index, name, task) in tasks {
+            let monitor = monitor.clone();
+            match thread::Builder::new().name(name).spawn(move || {
+                let guard = ReceiverGuard(monitor);
+                task(guard)
+            }) {
+                Ok(thread) => {
+                    threads.push((index, thread));
+                    let mut state = shared.state.lock();
+                    state.snapshot.created += 1;
+                    shared.changed(&mut state);
+                }
+                Err(error) => {
+                    startup_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if startup_error.is_some() {
+            shared.stopping();
+        } else {
+            let mut state = shared.state.lock();
+            state.spawning_done = true;
+            shared.serving(&mut state);
+        }
+        let mut receivers = Vec::with_capacity(threads.len());
+        for (index, thread) in threads {
+            if index == service_start {
+                workers.finish();
+            }
+            let result = thread.join();
+            receivers.push(ReceiverOutcome { index, result });
+            let mut state = shared.state.lock();
+            state.snapshot.joined += 1;
+            shared.changed(&mut state);
+        }
+        workers.finish();
+        drop(workers);
         let cleanup = panic::catch_unwind(AssertUnwindSafe(|| {
             let holder: &mut FilesystemHolder<FS> = Arc::get_mut(&mut filesystem)
                 .ok_or_else(|| io::Error::other("receiver still owns filesystem after joins"))?;

@@ -1635,8 +1635,12 @@ mod op {
         header: &'a fuse_in_header,
         opcode: &fuse_opcode,
         data: &'a [u8],
+        payload: Option<&'a [u8]>,
     ) -> Option<Operation<'a>> {
-        let mut data = ArgumentIterator::new(data);
+        let mut data = payload.map_or_else(
+            || ArgumentIterator::new(data),
+            |payload| ArgumentIterator::new_split(data, payload),
+        );
         Some(match opcode {
             fuse_opcode::FUSE_LOOKUP => Operation::Lookup(Lookup {
                 header,
@@ -1750,7 +1754,7 @@ mod op {
                     // or on macOS, or on FreeBSD.
                     // So we copy as much as available, and zerofill the rest.
                     let mut arg = fuse_init_in::new_zeroed();
-                    let data = data.fetch_all();
+                    let data = data.fetch_fixed_all();
                     // The oldest version of FUSE we support has four fields.
                     if data.len() < offset_of!(fuse_init_in, flags2) {
                         return None;
@@ -2126,6 +2130,7 @@ impl fmt::Display for Operation<'_> {
 pub(crate) struct AnyRequest<'a> {
     header: &'a fuse_in_header,
     data: &'a [u8],
+    payload: Option<&'a [u8]>,
 }
 
 impl<'a> AnyRequest<'a> {
@@ -2166,7 +2171,8 @@ impl<'a> AnyRequest<'a> {
             |e: num_enum::TryFromPrimitiveError<_>| RequestError::UnknownOperation(e.number),
         )?;
         // Parse/check operation arguments
-        op::parse(self.header, &opcode, self.data).ok_or(RequestError::InsufficientData)
+        op::parse(self.header, &opcode, self.data, self.payload)
+            .ok_or(RequestError::InsufficientData)
     }
 
     pub(crate) fn header(&self) -> &fuse_in_header {
@@ -2211,6 +2217,40 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
         Ok(Self {
             header,
             data: &data[size_of::<fuse_in_header>()..header.len as usize],
+            payload: None,
+        })
+    }
+}
+
+impl<'a> AnyRequest<'a> {
+    /// Parse the three separate regions of a FUSE-over-io_uring entry without
+    /// joining the operation header and payload into a temporary packet.
+    pub(crate) fn try_from_uring(
+        in_out: &'a [u8],
+        op_in: &'a [u8],
+        payload: &'a [u8],
+    ) -> Result<Self, RequestError> {
+        if in_out.len() != 128 || op_in.len() != 128 {
+            return Err(RequestError::ShortReadHeader(in_out.len().min(op_in.len())));
+        }
+        let mut header_data = ArgumentIterator::new(in_out);
+        let header: &fuse_in_header = header_data
+            .fetch()
+            .ok_or_else(|| RequestError::ShortReadHeader(header_data.len()))?;
+        let total = header.len as usize;
+        let fixed = total
+            .checked_sub(size_of::<fuse_in_header>() + payload.len())
+            .ok_or(RequestError::ShortRead(
+                total,
+                size_of::<fuse_in_header>() + payload.len(),
+            ))?;
+        if fixed > op_in.len() {
+            return Err(RequestError::ShortRead(fixed, op_in.len()));
+        }
+        Ok(Self {
+            header,
+            data: &op_in[..fixed],
+            payload: Some(payload),
         })
     }
 }
@@ -2278,6 +2318,30 @@ mod tests {
         0xed, 0x01, 0x00, 0x00, 0xe7, 0x03, 0x00, 0x00, // umask, padding
         0x66, 0x6f, 0x6f, 0x2e, 0x74, 0x78, 0x74, 0x00, // name
     ]);
+
+    #[test]
+    fn ring_request_parses_separate_header_and_payload() {
+        let mut in_out = AlignedData([0u8; 128]);
+        in_out.0[..8].copy_from_slice(&[46, 0, 0, 0, 1, 0, 0, 0]);
+        in_out.0[8..16].copy_from_slice(&0xdead_beef_baad_f00du64.to_ne_bytes());
+        let op_in = AlignedData([0u8; 128]);
+        let request = AnyRequest::try_from_uring(&*in_out, &*op_in, b"child\0").unwrap();
+        assert_eq!(request.unique(), RequestId(0xdead_beef_baad_f00d));
+        match request.operation().unwrap() {
+            Operation::Lookup(lookup) => assert_eq!(lookup.name(), Path::new("child")),
+            operation => panic!("wrong operation: {operation}"),
+        }
+    }
+
+    #[test]
+    fn ring_init_uses_the_fixed_operation_header() {
+        let mut in_out = AlignedData([0u8; 128]);
+        in_out.0[..40].copy_from_slice(&INIT_REQUEST[..40]);
+        let mut op_in = AlignedData([0u8; 128]);
+        op_in.0[..64].copy_from_slice(&INIT_REQUEST[40..104]);
+        let request = AnyRequest::try_from_uring(&*in_out, &*op_in, &[]).unwrap();
+        assert!(matches!(request.operation().unwrap(), Operation::Init(_)));
+    }
 
     #[test]
     fn short_read_header() {

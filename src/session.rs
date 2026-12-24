@@ -6,6 +6,8 @@
 //! for filesystem operations under its mount point.
 
 pub(crate) mod lifecycle;
+#[cfg(target_os = "linux")]
+pub(crate) mod uring;
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -261,94 +263,118 @@ impl<FS: Filesystem> Session<FS> {
     /// # Errors
     /// Returns any final error when the session comes to an end.
     pub fn run(self) -> io::Result<()> {
-        let Session {
-            filesystem,
-            ch,
-            mount: _do_not_umount_yet,
-            allowed,
-            session_owner,
-            proto_version: _,
-            receive_buffer,
-            config,
-        } = self;
-
-        let n_threads = config.n_threads.unwrap_or(1);
-
-        if !cfg!(target_os = "linux") && n_threads != 1 {
-            // TODO: check whether it works on macOS/FreeBSD and enable if it works.
-            return Err(io::Error::other(
-                "n_threads != 1 is only supported on Linux",
-            ));
-        }
-
-        let Some(n_threads_minus_one) = n_threads.checked_sub(1) else {
-            return Err(io::Error::other("n_threads"));
-        };
-
-        let mut filesystem = Arc::new(filesystem);
-
-        let mut channels = Vec::with_capacity(n_threads);
-
-        for _ in 0..n_threads_minus_one {
-            if config.clone_fd {
-                #[cfg(target_os = "linux")]
-                {
-                    channels.push(ch.clone_fd()?);
-                    continue;
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    return Err(io::Error::other("clone_fd is only supported on Linux"));
-                }
-            } else {
-                channels.push(ch.clone());
+        if self.config.io_uring {
+            let outcome = self.into_runner().run();
+            if let Some(error) = outcome.startup_error {
+                return Err(error);
             }
-        }
-        channels.push(ch);
-
-        let mut threads = Vec::with_capacity(n_threads);
-
-        for (i, ch) in channels.into_iter().enumerate() {
-            let thread_name = format!("fuser-{i}");
-            let event_loop = SessionEventLoop {
-                thread_name: thread_name.clone(),
-                filesystem: filesystem.clone(),
+            let mut result = Ok(());
+            for receiver in outcome.receivers {
+                match receiver.result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) if result.is_ok() => result = Err(error),
+                    Ok(Err(_)) => {}
+                    Err(_) if result.is_ok() => {
+                        result = Err(io::Error::other("event loop thread panicked"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            match outcome.cleanup {
+                Ok(Ok(())) => result,
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err(io::Error::other("filesystem cleanup panicked")),
+            }
+        } else {
+            let Session {
+                filesystem,
                 ch,
+                mount: _do_not_umount_yet,
                 allowed,
                 session_owner,
+                proto_version: _,
                 receive_buffer,
-            };
-            threads.push(
-                thread::Builder::new()
-                    .name(thread_name)
-                    .spawn(move || event_loop.event_loop())?,
-            );
-        }
+                config,
+            } = self;
 
-        let mut reply: io::Result<()> = Ok(());
-        for thread in threads {
-            let res = match thread.join() {
-                Ok(res) => res,
-                Err(_) => {
-                    return Err(io::Error::other("event loop thread panicked"));
-                }
+            let n_threads = config.n_threads.unwrap_or(1);
+
+            if !cfg!(target_os = "linux") && n_threads != 1 {
+                // TODO: check whether it works on macOS/FreeBSD and enable if it works.
+                return Err(io::Error::other(
+                    "n_threads != 1 is only supported on Linux",
+                ));
+            }
+
+            let Some(n_threads_minus_one) = n_threads.checked_sub(1) else {
+                return Err(io::Error::other("n_threads"));
             };
-            if let Err(e) = res {
-                if reply.is_ok() {
-                    reply = Err(e);
+
+            let mut filesystem = Arc::new(filesystem);
+
+            let mut channels = Vec::with_capacity(n_threads);
+
+            for _ in 0..n_threads_minus_one {
+                if config.clone_fd {
+                    #[cfg(target_os = "linux")]
+                    {
+                        channels.push(ch.clone_fd()?);
+                        continue;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        return Err(io::Error::other("clone_fd is only supported on Linux"));
+                    }
+                } else {
+                    channels.push(ch.clone());
                 }
             }
+            channels.push(ch);
+
+            let mut threads = Vec::with_capacity(n_threads);
+
+            for (i, ch) in channels.into_iter().enumerate() {
+                let thread_name = format!("fuser-{i}");
+                let event_loop = SessionEventLoop {
+                    thread_name: thread_name.clone(),
+                    filesystem: filesystem.clone(),
+                    ch,
+                    allowed,
+                    session_owner,
+                    receive_buffer,
+                };
+                threads.push(
+                    thread::Builder::new()
+                        .name(thread_name)
+                        .spawn(move || event_loop.event_loop())?,
+                );
+            }
+
+            let mut reply: io::Result<()> = Ok(());
+            for thread in threads {
+                let res = match thread.join() {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(io::Error::other("event loop thread panicked"));
+                    }
+                };
+                if let Err(e) = res {
+                    if reply.is_ok() {
+                        reply = Err(e);
+                    }
+                }
+            }
+
+            let Some(filesystem) = Arc::get_mut(&mut filesystem) else {
+                return Err(io::Error::other(
+                    "BUG: must have one refcount for filesystem",
+                ));
+            };
+
+            filesystem.destroy();
+
+            reply
         }
-
-        let Some(filesystem) = Arc::get_mut(&mut filesystem) else {
-            return Err(io::Error::other(
-                "BUG: must have one refcount for filesystem",
-            ));
-        };
-
-        filesystem.destroy();
-
-        reply
     }
 
     fn handshake(&mut self) -> io::Result<()> {
@@ -432,6 +458,25 @@ impl<FS: Filesystem> Session<FS> {
             }
 
             let mut config = KernelConfig::new(init.capabilities(), init.max_readahead(), v);
+
+            #[cfg(target_os = "linux")]
+            if self.config.io_uring {
+                if let Err(absent) = config.add_capabilities(InitFlags::FUSE_OVER_IO_URING) {
+                    error!("FUSE-over-io_uring was requested but {absent:?} is unavailable");
+                    <ReplyRaw as Reply>::new(
+                        request.unique(),
+                        ReplySender::Channel(self.ch.sender()),
+                    )
+                    .send_ll(&ResponseErrno(ll::Errno::EOPNOTSUPP));
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            if self.config.io_uring {
+                <ReplyRaw as Reply>::new(request.unique(), ReplySender::Channel(self.ch.sender()))
+                    .send_ll(&ResponseErrno(ll::Errno::EOPNOTSUPP));
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+            }
 
             // Call filesystem init method and give it a chance to return an error
             let Some(filesystem) = &mut self.filesystem.fs else {
