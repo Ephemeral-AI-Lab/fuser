@@ -11,7 +11,7 @@ use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
@@ -334,28 +334,46 @@ impl Ring {
 
     fn submit(&self) -> io::Result<()> {
         let sq = &self.params.sq_off;
-        let head = atomic_load(self.sq.ptr, sq.head, Ordering::Acquire);
-        let tail = atomic_load(self.sq.ptr, sq.tail, Ordering::Relaxed);
-        let pending = tail.wrapping_sub(head);
-        if pending == 0 {
-            return Ok(());
-        }
-        // SAFETY: this is the live ring fd; no sigset is passed.
-        let submitted = unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_enter,
-                self._fd.as_raw_fd(),
-                pending,
-                0,
-                0,
-                ptr::null::<libc::sigset_t>(),
-                0,
-            )
-        };
-        if submitted < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        loop {
+            let head = atomic_load(self.sq.ptr, sq.head, Ordering::Acquire);
+            let tail = atomic_load(self.sq.ptr, sq.tail, Ordering::Relaxed);
+            let pending = tail.wrapping_sub(head);
+            if pending == 0 {
+                return Ok(());
+            }
+            // SAFETY: this is the live ring fd; no sigset is passed.
+            let submitted = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_enter,
+                    self._fd.as_raw_fd(),
+                    pending,
+                    0,
+                    0,
+                    ptr::null::<libc::sigset_t>(),
+                    0,
+                )
+            };
+            if submitted < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if submitted == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "io_uring_enter made no submission progress",
+                ));
+            }
+            if submitted > libc::c_long::from(pending) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "io_uring_enter submitted more than the pending SQEs",
+                ));
+            }
+            // A short submission is not completion: reload the kernel's head
+            // and submit the remainder before releasing the queue lock.
         }
     }
 
@@ -366,7 +384,8 @@ impl Ring {
         let tail = atomic_load(base, cq.tail, Ordering::Acquire);
         let mask = atomic_load(base, cq.ring_mask, Ordering::Relaxed);
         let mut ready = SmallVec::new();
-        for current in head..tail {
+        let mut current = head;
+        while current != tail {
             // SAFETY: current & mask addresses a CQE between the published
             // head and acquire-loaded tail. Copy it before advancing head.
             let cqe = unsafe {
@@ -379,6 +398,7 @@ impl Ring {
             if cqe.user_data != 0 && index < QUEUE_DEPTH {
                 ready.push((index, cqe));
             }
+            current = current.wrapping_add(1);
         }
         atomic_store(base, cq.head, tail, Ordering::Release);
         ready
@@ -420,22 +440,26 @@ impl UringQueue {
         // Do not hold the SQ/CQ mutex here. A service thread can submit a
         // commit, whose completion wakes this wait, while we sleep. Queue
         // ownership keeps fd alive until every reply has dropped its entry.
-        // SAFETY: fd is the live ring descriptor; no sigset is passed.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_io_uring_enter,
-                self.fd,
-                0,
-                1,
-                IORING_ENTER_GETEVENTS,
-                ptr::null::<libc::sigset_t>(),
-                0,
-            )
-        };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+        loop {
+            // SAFETY: fd is the live ring descriptor; no sigset is passed.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_enter,
+                    self.fd,
+                    0,
+                    1,
+                    IORING_ENTER_GETEVENTS,
+                    ptr::null::<libc::sigset_t>(),
+                    0,
+                )
+            };
+            if result >= 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
     }
 
@@ -444,15 +468,19 @@ impl UringQueue {
     }
 }
 
-struct AlignedHeader {
+/// Page-aligned raw allocation. Raw ownership, rather than Box<[u8]>, is
+/// required because the shared entry writes through this pointer after all
+/// request borrows have ended.
+struct AlignedBuffer {
     ptr: *mut u8,
     layout: Layout,
+    len: usize,
 }
 
-impl AlignedHeader {
-    fn new() -> io::Result<Self> {
+impl AlignedBuffer {
+    fn new(len: usize) -> io::Result<Self> {
         let page = page_size::get();
-        let layout = Layout::from_size_align(page.max(REQ_HEADER_SIZE), page)
+        let layout = Layout::from_size_align(page.max(len), page)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         // SAFETY: layout is nonzero and valid; the allocation is freed in Drop.
         let ptr = unsafe { alloc::alloc(layout) };
@@ -461,11 +489,15 @@ impl AlignedHeader {
         }
         // SAFETY: the allocation is writable for layout.size() bytes.
         unsafe { ptr::write_bytes(ptr, 0, layout.size()) };
-        Ok(Self { ptr, layout })
+        Ok(Self { ptr, layout, len })
+    }
+
+    fn len(&self) -> usize {
+        self.len
     }
 }
 
-impl Drop for AlignedHeader {
+impl Drop for AlignedBuffer {
     fn drop(&mut self) {
         // SAFETY: ptr/layout are unchanged since allocation.
         unsafe { alloc::dealloc(self.ptr, self.layout) };
@@ -475,16 +507,17 @@ impl Drop for AlignedHeader {
 pub(crate) struct UringEntry {
     index: usize,
     queue: Arc<UringQueue>,
-    header: AlignedHeader,
-    payload: Box<[u8]>,
+    header: AlignedBuffer,
+    payload: AlignedBuffer,
     iov: [libc::iovec; 2],
 }
 
 // SAFETY: the kernel owns an entry between REGISTER/COMMIT and its next CQE.
-// Userspace reads or writes it only after that CQE and before the matching
-// COMMIT. Arc keeps the allocation and queue alive through that interval.
+// Userspace reads only after that CQE. UringCompletion writes and commits only
+// after every request borrow has ended, at most once. Arc keeps the allocation
+// and queue alive through that interval, including an asynchronous reply.
 unsafe impl Send for UringEntry {}
-// SAFETY: see Send. Reply construction and commit each happen once for a CQE.
+// SAFETY: see Send. UringCompletion provides the single-commit exclusion.
 unsafe impl Sync for UringEntry {}
 
 impl std::fmt::Debug for UringEntry {
@@ -498,8 +531,8 @@ impl std::fmt::Debug for UringEntry {
 
 impl UringEntry {
     fn new(queue: Arc<UringQueue>, index: usize, payload_size: usize) -> io::Result<Arc<Self>> {
-        let header = AlignedHeader::new()?;
-        let payload = vec![0; payload_size].into_boxed_slice();
+        let header = AlignedBuffer::new(REQ_HEADER_SIZE)?;
+        let payload = AlignedBuffer::new(payload_size)?;
         let mut entry = Arc::new(Self {
             index,
             queue,
@@ -517,11 +550,16 @@ impl UringEntry {
                 iov_len: mutable.header.layout.size(),
             },
             libc::iovec {
-                iov_base: mutable.payload.as_mut_ptr().cast::<libc::c_void>(),
+                iov_base: mutable.payload.ptr.cast::<libc::c_void>(),
                 iov_len: mutable.payload.len(),
             },
         ];
         Ok(entry)
+    }
+
+    fn commit_id(&self) -> u64 {
+        // SAFETY: the aligned header reserves this u64 at ENT_COMMIT_ID.
+        unsafe { ptr::read(self.header.ptr.add(ENT_COMMIT_ID).cast::<u64>()) }
     }
 
     fn request(&self) -> io::Result<RequestParts<'_>> {
@@ -531,14 +569,14 @@ impl UringEntry {
             let header = std::slice::from_raw_parts(self.header.ptr, REQ_HEADER_SIZE);
             let payload_size =
                 ptr::read(self.header.ptr.add(ENT_PAYLOAD_SIZE).cast::<u32>()) as usize;
-            let commit_id = ptr::read(self.header.ptr.add(ENT_COMMIT_ID).cast::<u64>());
+            let commit_id = self.commit_id();
             if payload_size > self.payload.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "FUSE ring request exceeds its payload buffer",
                 ));
             }
-            let payload = std::slice::from_raw_parts(self.payload.as_ptr(), payload_size);
+            let payload = std::slice::from_raw_parts(self.payload.ptr, payload_size);
             Ok((
                 &header[..IN_OUT_SIZE],
                 &header[IN_OUT_SIZE..IN_OUT_SIZE + OP_IN_SIZE],
@@ -548,49 +586,43 @@ impl UringEntry {
         }
     }
 
-    fn reply(&self, data: &[IoSlice<'_>], commit_id: u64) -> io::Result<()> {
-        if data
-            .first()
-            .is_none_or(|header| header.len() < size_of::<abi::fuse_out_header>())
-        {
+    fn unique(&self) -> u64 {
+        // SAFETY: fuse_in_header.unique is the aligned u64 at byte 8.
+        unsafe { ptr::read(self.header.ptr.add(8).cast::<u64>()) }
+    }
+
+    fn release(&self, commit_id: u64) -> io::Result<()> {
+        self.queue.commit(self, commit_id)
+    }
+
+    /// Writes one owned response and commits only after the request's slices
+    /// have been dropped. `UringCompletion` is the only caller.
+    fn reply(&self, data: &[u8], commit_id: u64) -> io::Result<()> {
+        let header_len = size_of::<abi::fuse_out_header>();
+        if data.len() < header_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "FUSE ring reply has no output header",
             ));
         }
-        let payload_len = data[1..].iter().try_fold(0usize, |total, slice| {
-            total.checked_add(slice.len()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "FUSE ring reply length overflow",
-                )
-            })
-        })?;
-        // SAFETY: this request owns the entry until commit. The source slices
-        // live for this call and do not overlap the entry's allocations.
+        let payload_len = data.len() - header_len;
+        // SAFETY: UringCompletion proves no request borrow remains and permits
+        // this write once. The owned response cannot overlap the entry.
         unsafe {
             if payload_len <= self.payload.len() {
+                ptr::copy_nonoverlapping(data.as_ptr(), self.header.ptr, header_len);
                 ptr::copy_nonoverlapping(
-                    data[0].as_ptr(),
-                    self.header.ptr,
-                    size_of::<abi::fuse_out_header>(),
+                    data.as_ptr().add(header_len),
+                    self.payload.ptr,
+                    payload_len,
                 );
-                let mut output = self.payload.as_ptr() as *mut u8;
-                for slice in &data[1..] {
-                    ptr::copy_nonoverlapping(slice.as_ptr(), output, slice.len());
-                    output = output.add(slice.len());
-                }
             } else {
                 let header = abi::fuse_out_header {
-                    len: size_of::<abi::fuse_out_header>() as u32,
+                    len: header_len as u32,
                     error: -libc::EINVAL,
-                    unique: ptr::read(self.header.ptr.add(8).cast::<u64>()),
+                    unique: self.unique(),
                 };
-                ptr::copy_nonoverlapping(
-                    header.as_bytes().as_ptr(),
-                    self.header.ptr,
-                    size_of::<abi::fuse_out_header>(),
-                );
+                ptr::copy_nonoverlapping(header.as_bytes().as_ptr(), self.header.ptr, header_len);
             }
             ptr::write(
                 self.header.ptr.add(ENT_PAYLOAD_SIZE).cast::<u32>(),
@@ -618,33 +650,147 @@ impl UringEntry {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct UringReply {
+/// One CQE's completion. Replies are copied while RequestWithSender borrows
+/// the entry; neither those buffers nor their commit are touched until the
+/// borrow ends. An asynchronous reply keeps this object alive past dispatch.
+#[derive(Debug)]
+struct UringCompletion {
     entry: Arc<UringEntry>,
     commit_id: u64,
     channel: ChannelSender,
+    dispatching: AtomicBool,
+    replied: AtomicBool,
+    committed: AtomicBool,
+    pending: Mutex<Option<Vec<u8>>>,
 }
 
-impl UringReply {
-    fn new(entry: Arc<UringEntry>, commit_id: u64, channel: ChannelSender) -> Self {
-        Self {
+impl UringCompletion {
+    fn new(entry: Arc<UringEntry>, commit_id: u64, channel: ChannelSender) -> Arc<Self> {
+        Arc::new(Self {
             entry,
             commit_id,
             channel,
+            dispatching: AtomicBool::new(true),
+            replied: AtomicBool::new(false),
+            committed: AtomicBool::new(false),
+            pending: Mutex::new(None),
+        })
+    }
+
+    fn send(&self, data: &[IoSlice<'_>]) -> io::Result<()> {
+        let header_len = size_of::<abi::fuse_out_header>();
+        if data.first().is_none_or(|header| header.len() < header_len) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FUSE ring reply has no output header",
+            ));
+        }
+        if self
+            .replied
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "FUSE ring request already has a reply",
+            ));
+        }
+        let len = data.iter().try_fold(0usize, |total, slice| {
+            total.checked_add(slice.len()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FUSE ring reply length overflow",
+                )
+            })
+        })?;
+        let mut owned = Vec::with_capacity(len);
+        for slice in data {
+            owned.extend_from_slice(slice);
+        }
+        *self.pending.lock() = Some(owned);
+        if !self.dispatching.load(Ordering::Acquire) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// At most one caller takes the owned response. If send is still copying,
+    /// its post-store dispatching observation performs the flush instead.
+    fn flush(&self) -> io::Result<()> {
+        match self.pending.lock().take() {
+            Some(data) => self.commit(Some(data)),
+            None => Ok(()),
         }
     }
 
+    fn commit(&self, data: Option<Vec<u8>>) -> io::Result<()> {
+        if self.committed.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "FUSE ring entry was already committed",
+            ));
+        }
+        match data {
+            Some(data) => self.entry.reply(&data, self.commit_id),
+            None => self.entry.release(self.commit_id),
+        }
+    }
+
+    /// Ends the request-borrow scope. With no asynchronous sender left, an
+    /// unanswered request (forget, batch-forget or a parse failure) still
+    /// recommits its entry. Otherwise a later send or the last sender's Drop
+    /// performs that exactly-once completion.
+    fn finish(self: Arc<Self>) -> io::Result<()> {
+        self.dispatching.store(false, Ordering::Release);
+        self.flush()?;
+        if self.replied.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match Arc::try_unwrap(self) {
+            Ok(completion) => completion.commit(None),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+impl Drop for UringCompletion {
+    fn drop(&mut self) {
+        if self.committed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Err(error) = self.entry.release(self.commit_id) {
+            log::error!("Failed to release an unanswered FUSE ring entry: {error}");
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UringReply {
+    completion: Arc<UringCompletion>,
+}
+
+impl UringReply {
+    fn new(completion: Arc<UringCompletion>) -> Self {
+        Self { completion }
+    }
+
     pub(crate) fn send(&self, data: &[IoSlice<'_>]) -> io::Result<()> {
-        self.entry.reply(data, self.commit_id)
+        self.completion.send(data)
     }
 
     pub(crate) fn open_backing(&self, fd: std::os::fd::BorrowedFd<'_>) -> io::Result<BackingId> {
-        self.entry.open_backing(&self.channel, fd)
+        self.completion
+            .entry
+            .open_backing(&self.completion.channel, fd)
     }
 
     pub(crate) unsafe fn wrap_backing(&self, id: u32) -> BackingId {
         // SAFETY: the caller upholds ChannelSender::wrap_backing's contract.
-        unsafe { self.entry.wrap_backing(&self.channel, id) }
+        unsafe {
+            self.completion
+                .entry
+                .wrap_backing(&self.completion.channel, id)
+        }
     }
 }
 
@@ -748,19 +894,31 @@ impl<FS: Filesystem> UringWorker<FS> {
             let Some((entry, commit_id)) = received else {
                 return Ok(());
             };
-            let (in_out, op_in, payload, received_commit) = entry.request()?;
-            if received_commit != commit_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "FUSE ring entry commit ID changed before dispatch",
-                ));
-            }
-            let sender = UringReply::new(entry.clone(), commit_id, self.event_loop.ch.sender());
-            let request =
-                RequestWithSender::new_uring(sender, in_out, op_in, payload).ok_or_else(|| {
+            let completion =
+                UringCompletion::new(entry.clone(), commit_id, self.event_loop.ch.sender());
+            let result: io::Result<()> = (|| {
+                let (in_out, op_in, payload, received_commit) = entry.request()?;
+                if received_commit != commit_id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "FUSE ring entry commit ID changed before dispatch",
+                    ));
+                }
+                let request = RequestWithSender::new_uring(
+                    UringReply::new(completion.clone()),
+                    in_out,
+                    op_in,
+                    payload,
+                )
+                .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Invalid FUSE ring request")
                 })?;
-            request.dispatch(&self.event_loop);
+                request.dispatch(&self.event_loop);
+                drop(request);
+                Ok(())
+            })();
+            let finished = completion.finish();
+            result.and(finished)?;
         }
     }
 }
@@ -799,13 +957,36 @@ impl<FS: Filesystem> UringEventLoop<FS> {
             for (index, cqe) in queue.drain() {
                 if cqe.res < 0 {
                     let errno = -cqe.res;
-                    if matches!(errno, libc::ENODEV | libc::ENOTCONN) {
+                    if matches!(errno, libc::ECANCELED | libc::ENODEV | libc::ENOTCONN) {
                         return Ok(());
                     }
                     return Err(io::Error::from_raw_os_error(errno));
                 }
                 let entry = entries[index].clone();
-                let (_, _, _, commit_id) = entry.request()?;
+                let (destroy, commit_id) = match entry.request() {
+                    Ok((in_out, _, _, commit_id)) => {
+                        let opcode = u32::from_ne_bytes(
+                            in_out[4..8].try_into().expect("ring header has an opcode"),
+                        );
+                        (opcode == abi::fuse_opcode::FUSE_DESTROY as u32, commit_id)
+                    }
+                    Err(error) => {
+                        if let Err(release) = entry.release(entry.commit_id()) {
+                            log::error!("Failed to release an invalid FUSE ring entry: {release}");
+                        }
+                        return Err(error);
+                    }
+                };
+                if destroy {
+                    // Match the ordinary channel: acknowledge DESTROY, then
+                    // leave this receive loop. No callback may retain a reply.
+                    let response = abi::fuse_out_header {
+                        len: size_of::<abi::fuse_out_header>() as u32,
+                        error: 0,
+                        unique: entry.unique(),
+                    };
+                    return entry.reply(response.as_bytes(), commit_id);
+                }
                 self.workers.dispatch(entry, commit_id);
             }
         }
@@ -824,6 +1005,14 @@ mod tests {
         assert_eq!(REQ_HEADER_SIZE, 288);
         assert_eq!(ENT_COMMIT_ID, 264);
         assert_eq!(ENT_PAYLOAD_SIZE, 272);
+    }
+
+    #[test]
+    fn request_buffers_are_page_aligned_without_box_aliasing() {
+        let payload = AlignedBuffer::new(13).unwrap();
+        assert_eq!(payload.ptr as usize % page_size::get(), 0);
+        assert_eq!(payload.len(), 13);
+        assert!(payload.layout.size() >= 13);
     }
 
     #[test]

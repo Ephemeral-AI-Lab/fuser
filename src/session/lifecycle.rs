@@ -196,10 +196,18 @@ impl SessionOutcome {
 pub struct SessionRunner<FS: Filesystem> {
     session: Session<FS>,
     monitor: SessionMonitor,
+    #[cfg(target_os = "linux")]
+    queue_count: usize,
 }
 
 impl<FS: Filesystem> SessionRunner<FS> {
     pub(super) fn new(session: Session<FS>) -> Self {
+        #[cfg(target_os = "linux")]
+        let queue_count = if session.config.io_uring {
+            thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        } else {
+            1
+        };
         let monitor = SessionMonitor(Arc::new(Shared {
             state: Mutex::new(State {
                 snapshot: SessionSnapshot {
@@ -208,8 +216,10 @@ impl<FS: Filesystem> SessionRunner<FS> {
                     configured: {
                         let service = session.config.n_threads.unwrap_or(1);
                         if session.config.io_uring {
-                            let queues = std::thread::available_parallelism()
-                                .map_or(1, std::num::NonZeroUsize::get);
+                            #[cfg(target_os = "linux")]
+                            let queues = queue_count;
+                            #[cfg(not(target_os = "linux"))]
+                            let queues = 1;
                             1 + queues + service
                         } else {
                             service
@@ -224,7 +234,12 @@ impl<FS: Filesystem> SessionRunner<FS> {
             }),
             changed: Condvar::new(),
         }));
-        Self { session, monitor }
+        Self {
+            session,
+            monitor,
+            #[cfg(target_os = "linux")]
+            queue_count,
+        }
     }
 
     /// Retain a monitor before transferring the runner to its session owner.
@@ -243,7 +258,9 @@ impl<FS: Filesystem> SessionRunner<FS> {
     }
 
     fn run_plain(self) -> SessionOutcome {
-        let Self { session, monitor } = self;
+        let Self {
+            session, monitor, ..
+        } = self;
         let Session {
             filesystem,
             ch,
@@ -354,7 +371,11 @@ impl<FS: Filesystem> SessionRunner<FS> {
 
         type Task = Box<dyn FnOnce(ReceiverGuard) -> io::Result<()> + Send>;
 
-        let Self { session, monitor } = self;
+        let Self {
+            session,
+            monitor,
+            queue_count,
+        } = self;
         let Session {
             filesystem,
             ch,
@@ -367,7 +388,6 @@ impl<FS: Filesystem> SessionRunner<FS> {
         } = session;
         let shared = &monitor.0;
         let service_count = config.n_threads.unwrap_or(1);
-        let queue_count = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         {
             let mut state = shared.state.lock();
             state.snapshot.phase = SessionPhase::Starting;

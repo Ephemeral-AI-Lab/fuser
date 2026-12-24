@@ -281,7 +281,6 @@ impl<FS: Filesystem> Session<FS> {
                 }
             }
             match outcome.cleanup {
-                Ok(result) if result.is_ok() => result,
                 Ok(Ok(())) => result,
                 Ok(Err(error)) => Err(error),
                 Err(_) => Err(io::Error::other("filesystem cleanup panicked")),
@@ -469,20 +468,14 @@ impl<FS: Filesystem> Session<FS> {
                         ReplySender::Channel(self.ch.sender()),
                     )
                     .send_ll(&ResponseErrno(ll::Errno::EOPNOTSUPP));
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "kernel or fuse.enable_uring does not offer FUSE_OVER_IO_URING",
-                    ));
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
                 }
             }
             #[cfg(not(target_os = "linux"))]
             if self.config.io_uring {
                 <ReplyRaw as Reply>::new(request.unique(), ReplySender::Channel(self.ch.sender()))
                     .send_ll(&ResponseErrno(ll::Errno::EOPNOTSUPP));
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "FUSE-over-io_uring is only available on Linux",
-                ));
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
             }
 
             // Call filesystem init method and give it a chance to return an error
