@@ -102,6 +102,7 @@ jobs:
         run: INTERACTIVE="" make pre
 
   mac-ci:
+    if: ${{ false }} # GitHub resources are tight and temporarily disabled
     # macOS 27, which fuser needs for macFUSE. GitHub names this image for its Xcode
     runs-on: xcode-27
     env:
