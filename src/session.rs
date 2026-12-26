@@ -156,7 +156,7 @@ impl<FS: Filesystem> Session<FS> {
     /// Prepare an observable receiver lifecycle without starting its threads.
     ///
     /// The runner retains all receiver joins, including after partial startup
-    /// or a receiver panic. Its monitor establishes all-loop serving without
+    /// or a receiver panic. Its monitor establishes initial-loop serving without
     /// filesystem probes. Mount ownership remains the Session's original policy;
     /// use `from_fd` for externally owned mount and detach control.
     pub fn into_runner(self) -> lifecycle::SessionRunner<FS> {
@@ -547,37 +547,73 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
     }
 
     fn event_loop_started(&self, started: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        self.event_loop_controlled(started, &FixedReceiveControl)
+    }
+
+    fn event_loop_controlled<C: ReceiveControl>(
+        &self,
+        started: impl FnOnce() -> io::Result<()>,
+        control: &C,
+    ) -> io::Result<()> {
         // Buffer for receiving requests from the kernel. Only one is allocated and
         // it is reused immediately after dispatching to conserve memory and allocations.
         let mut buf = FuseReadBuf::with_size(self.receive_buffer);
         let buf = buf.as_mut();
         started()?;
         loop {
+            if !control.before_receive() {
+                return Ok(());
+            }
             // Read the next request from the given channel to kernel driver
             // The kernel driver makes sure that we get exactly one request per read
             match self.ch.receive_retrying(buf) {
-                Ok(size) => match RequestWithSender::new(self.ch.sender(), &buf[..size]) {
-                    // Dispatch request
-                    Some(req) => {
-                        if let Ok(Operation::Destroy(_)) = req.request.operation() {
-                            req.reply::<ReplyEmpty>().ok();
-                            return Ok(());
-                        } else {
-                            req.dispatch(self)
+                Ok(size) => {
+                    control.received();
+                    match RequestWithSender::new(self.ch.sender(), &buf[..size]) {
+                        // Dispatch request
+                        Some(req) => {
+                            if let Ok(Operation::Destroy(_)) = req.request.operation() {
+                                req.reply::<ReplyEmpty>().ok();
+                                return Ok(());
+                            }
+                            req.dispatch(self);
+                            if !control.dispatched() {
+                                return Ok(());
+                            }
+                        }
+                        // Quit loop on illegal request
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Invalid request",
+                            ));
                         }
                     }
-                    // Quit loop on illegal request
-                    None => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "Invalid request",
-                        ));
-                    }
-                },
+                }
                 Err(nix::errno::Errno::ENODEV) => return Ok(()),
                 Err(err) => return Err(err.into()),
             }
         }
+    }
+}
+
+trait ReceiveControl {
+    fn before_receive(&self) -> bool;
+    fn received(&self);
+    fn dispatched(&self) -> bool;
+}
+
+struct FixedReceiveControl;
+
+impl ReceiveControl for FixedReceiveControl {
+    fn before_receive(&self) -> bool {
+        true
+    }
+
+    fn received(&self) {}
+
+    fn dispatched(&self) -> bool {
+        true
     }
 }
 

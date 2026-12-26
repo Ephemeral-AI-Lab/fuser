@@ -8,6 +8,8 @@
   Mount and connection disposition remain with the caller.
 * Size receiver buffers from the negotiated maximum write size instead of
   allocating the protocol maximum for every receiver.
+* Scale `SessionRunner` Linux receive loops from two up to `Config::n_threads`
+  on demand instead of starting every configured loop at mount.
 
 ## 0.18.0 - 2026-07-22
 * Remove deprecated feature flags `abi-*`
