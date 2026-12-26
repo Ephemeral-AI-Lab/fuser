@@ -8,6 +8,9 @@
   Mount and connection disposition remain with the caller.
 * Size receiver buffers from the negotiated maximum write size instead of
   allocating the protocol maximum for every receiver.
+* Scale Linux receive loops from two up to `Config::n_threads` on demand and
+  retire excess idle loops after a short cooldown instead of permanently
+  occupying every CPU slot.
 
 ## 0.18.0 - 2026-07-22
 * Remove deprecated feature flags `abi-*`
