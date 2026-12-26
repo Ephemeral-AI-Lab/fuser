@@ -12,6 +12,9 @@ use parking_lot::{Condvar, Mutex};
 use super::{FilesystemHolder, Session, SessionEventLoop};
 use crate::Filesystem;
 
+#[cfg(target_os = "linux")]
+mod adaptive;
+
 /// Monotonic phase of one original session run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionPhase {
@@ -19,9 +22,9 @@ pub enum SessionPhase {
     Prepared,
     /// Threads are being created and rendezvousing before receiving requests.
     Starting,
-    /// Every configured loop entered and the startup rendezvous was released.
+    /// The initial receive loops entered and the startup rendezvous was released.
     Serving,
-    /// Startup failed or at least one receiver exited; other joins may remain.
+    /// Startup failed or a receiver exited abnormally; other joins may remain.
     Stopping,
     /// Every created receiver was joined and filesystem cleanup was attempted.
     /// This is a disposal fact, not a successful-outcome verdict.
@@ -31,17 +34,17 @@ pub enum SessionPhase {
 /// Fixed-size observation; detailed original outcomes belong to SessionOutcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionSnapshot {
-    /// Current phase; Serving is revoked on the first receiver exit.
+    /// Current phase; Serving is revoked on the first abnormal receiver exit.
     pub phase: SessionPhase,
     /// Monotonic revision for event waits, within this session only.
     pub revision: u64,
-    /// Configured receiver count.
+    /// Maximum concurrent receiver count.
     pub configured: usize,
     /// Successful spawn calls acknowledged by the session owner.
     pub created: usize,
-    /// Loops that reached the rendezvous after allocating their receive buffer.
+    /// Cumulative loops that reached the rendezvous after allocating their buffer.
     pub entered: usize,
-    /// Loops whose receive/dispatch invocation exited or unwound.
+    /// Cumulative loops whose receive/dispatch invocation exited or unwound.
     pub exited: usize,
     /// Created threads whose original join results were consumed.
     pub joined: usize,
@@ -68,10 +71,11 @@ impl Shared {
 
     fn serving(&self, state: &mut State) {
         let s = &mut state.snapshot;
+        let initial = s.configured.min(2);
         if s.phase == SessionPhase::Starting
             && state.spawning_done
-            && s.created == s.configured
-            && s.entered == s.configured
+            && s.created >= initial
+            && s.entered >= initial
         {
             s.phase = SessionPhase::Serving;
         }
@@ -226,6 +230,14 @@ impl<FS: Filesystem> SessionRunner<FS> {
     /// Run once, retain every created receiver and consume every original join.
     /// No error path automatically detaches, aborts or retries the connection.
     pub fn run(self) -> SessionOutcome {
+        #[cfg(target_os = "linux")]
+        if matches!(self.session.config.n_threads.unwrap_or(1), 3..=65535) {
+            return adaptive::run(self.session, self.monitor);
+        }
+        self.run_fixed()
+    }
+
+    fn run_fixed(self) -> SessionOutcome {
         let Self { session, monitor } = self;
         let Session {
             filesystem,
@@ -282,7 +294,7 @@ impl<FS: Filesystem> SessionRunner<FS> {
                 match thread::Builder::new()
                     .name(event_loop.thread_name.clone())
                     .spawn(move || {
-                        let guard = ReceiverGuard(monitor);
+                        let guard = ReceiverGuard::new(monitor);
                         event_loop.event_loop_started(|| guard.enter())
                     }) {
                     Ok(thread) => {
@@ -332,11 +344,21 @@ impl<FS: Filesystem> SessionRunner<FS> {
     }
 }
 
-struct ReceiverGuard(SessionMonitor);
+struct ReceiverGuard {
+    monitor: SessionMonitor,
+    terminal: bool,
+}
 
 impl ReceiverGuard {
+    fn new(monitor: SessionMonitor) -> Self {
+        Self {
+            monitor,
+            terminal: true,
+        }
+    }
+
     fn enter(&self) -> io::Result<()> {
-        let shared = &self.0.0;
+        let shared = &self.monitor.0;
         let mut state = shared.state.lock();
         state.snapshot.entered += 1;
         shared.serving(&mut state);
@@ -352,14 +374,20 @@ impl ReceiverGuard {
             ))
         }
     }
+
+    fn retire(&mut self) {
+        self.terminal = false;
+    }
 }
 
 impl Drop for ReceiverGuard {
     fn drop(&mut self) {
-        let shared = &self.0.0;
+        let shared = &self.monitor.0;
         let mut state = shared.state.lock();
         state.snapshot.exited += 1;
-        state.snapshot.phase = SessionPhase::Stopping;
+        if self.terminal {
+            state.snapshot.phase = SessionPhase::Stopping;
+        }
         shared.changed(&mut state);
     }
 }

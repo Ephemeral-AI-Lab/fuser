@@ -12,7 +12,8 @@ pub struct Config {
     pub mount_options: Vec<MountOption>,
     /// Who can access the filesystem.
     pub acl: SessionACL,
-    /// Number of event loop threads. If unspecified, one thread is used.
+    /// Maximum number of event loop threads. If unspecified, one thread is used.
+    /// On Linux, counts above two start two threads and scale with pending work.
     pub n_threads: Option<usize>,
     /// Use `FUSE_DEV_IOC_CLONE` to give each worker thread its own fd.
     /// This enables more efficient request processing
